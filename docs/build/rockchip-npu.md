@@ -61,10 +61,29 @@ cmake --build build --parallel --target audiocpp_cli
 the flag off, selecting RKNN in `qwen3_tts.exec_plan` fails with
 `Qwen3 speech decoder RKNN: built without ENGINE_ENABLE_RKNN` rather than falling back silently.
 
+The same build ships as a Docker image: `.devops/rockchip.Dockerfile` (arm64-only; the
+`librknnrt.so` + headers are fetched at build time from the pinned SDK tag), and the container
+reaches the NPU through the driver's own device nodes — see `docs/docker.md`.
+
 ## Model preparation
 
-The `.rknn` is not downloadable and nothing in the runtime produces it. Build it on the host from
-the `Qwen/Qwen3-TTS-12Hz-0.6B-Base` checkpoint (the `speech_tokenizer` subdirectory, the same
+Prebuilt engines for RK3588 ship as `rknn` packages in the model specs, for the three families
+whose engines are validated on that board — install them like any other package and name the
+files by bare file name in the plan:
+
+```bash
+python3 tools/model_manager_v2.py install piper_lessac_medium_decoder_rk3588
+python3 tools/model_manager_v2.py install kokoro_82m_generator_rk3588
+python3 tools/model_manager_v2.py install qwen3_tts_0_6b_base_speech_decoder_rk3588
+```
+
+Each installs into the family's GGUF weight directory, so an `exec_plan` artifact can name it by
+file alone. The engines are compiled per SoC: these are RK3588 images, and the converter runs
+below are the path for any other target (and for rebuilding from the source checkpoints).
+
+Outside those packages, a `.rknn` is not downloadable and nothing in the runtime produces it.
+Build it on the host from the `Qwen/Qwen3-TTS-12Hz-0.6B-Base` checkpoint (the `speech_tokenizer`
+subdirectory, the same
 weights the GGUF package was converted from):
 
 ```bash
@@ -168,6 +187,41 @@ A `Resize` node for the mask upsample measures 50-53 dB in the PC simulator and 
 board — `Resize` does not lower to a target the board runtime accepts, so the upsampler is a
 `ConvTranspose1d` of all ones (exact nearest, and the same operator the decoder already runs on the
 NPU).
+
+### Piper duration encoder
+
+The same script with `--encoder` compiles the other half — the text encoder plus the duration
+discriminator — for a fixed phoneme-token width: it slices at `enc_p.proj` (the 2x inter_channels
+prior stats) and `dp.proj` (the flow conditioning), the two arrays the runtime's flow graphs and
+length regulator consume, right-pads tokens to `--frames` and compiles one engine per width. The
+slice is deterministic (all three piper `scales` scalars feed sampling, the duration ceiling and
+the discriminator's flow noise, strictly downstream of the seam), and piper's exported masks are
+pad-safe: a padded run reproduces the exact-length run on the real frames at 117-130 dB fp32,
+checked by the self-check on the graph the engine is compiled from. `scales` is not an input.
+
+```bash
+<rknn-venv>/bin/python tools/rknn/prepare_piper_tts_rknn_vocoder.py \
+  --voice-onnx en_US-lessac-medium.onnx --encoder --frames 128
+```
+
+With the frame axis pinned the graph constant-folds (992 to 463 nodes at the BASIC level), and
+what remains in every attention layer is a relative-shift chain: `Pad + Reshape + Slice` shifting
+the [N, 2N-1] relative-position slabs by one step per query row, unrolled N times. The RKNN
+kernels compute exactly those chains as garbage on the board — probes show the flatten-Pad tails
+filled with uninitialized memory (NaN, ±65504), one attention layer alone drags the engine to
+0.4 dB end to end, and a chain probe segfaults the runtime — while the PC simulator computes the
+same graph at 56 dB. The simulator is therefore not a gate for this export; a board probe is. The
+converter rewrites the chains into exact constant-index gathers (rel-logit bias via
+`GatherElements`, rel-value sum via `Gather + Mul + ReduceSum`, verified 121-131 dB fp32 against
+the raw slice), the engine computes 40-48 dB on the NPU, and the fold self-checks run on the
+rewritten graph.
+
+The gathers cost O(N^3) weight bytes: the index initializers are constants, so the toolkit folds
+them into per-row Toeplitz expansions — 137 MB at 128 tokens, 402 MB at 192, 2.9 GB at 384, and
+512 exhausts 31 GB of converter RAM. Compile narrow bins only. The sidecar walks the sorted ladder
+to the smallest engine that fits the token count and falls back to the ggml encoder above the
+widest: the wide widths are where the fp16 duration drift hurts most (see the measurements
+below), so the fallback is a quality gate, not a convenience.
 
 ### Inflect v2 (Micro/Nano) decoder
 
@@ -346,6 +400,95 @@ The exported graph is checked against the torch graph it was traced from, on the
 the runtime's walk, with the torch reference evaluated in the same sine form (124.6 dB), so the
 gate measures the export and not the approximation.
 
+### OmniVoice generator step graph
+
+`tools/rknn/prepare_omnivoice_rknn_generator.py` re-traces the whole diffusion-LM decoding step the
+GGUF weights describe — the 28-layer Qwen3 forward with the audio embedding blend, the RoPE ladder,
+the 8-head audio output projection and the packed classifier-free-guidance combine — at one fixed
+total-token length per engine, and compiles the ladder the session's `omnivoice.exec_plan`
+component `generator` selects. The seam is the step graph alone, in and out at the point of the
+ggml graph's own logits output: `input_ids [2,8,S]` (the packed CFG rows, text row doubling as
+codebook 0), `audio_mask [2,S]`, the additive `attn_mask [2,1,S,S]`, the RoPE tables
+`rope_cos [2,S,head_dim/2]` / `rope_sin` (the host computes the float64 angles mod 2*pi and the
+trig tables become inputs; the board's fp16 graph must never see raw positions, because fp16
+`Cos`/`Sin` of a ~1e3-rad argument quantizes the argument and renders noise - the qwen3 vocoder's
+`freqs_in` precedent), and `guidance [1]` in; guided conditional logits `[1,8,S,1025]` out,
+cropped by the sidecar to the conditional target block. All scoring (log_softmax, layer penalty,
+gumbel, top-k fill) stays in the host loop, where the ggml path's `device_scoring=false` branch
+already reads it.
+
+The converter recipe the graph needed is stricter than the other producers' (measured on this
+converter, 2.3.2): constant folding at torch-export time (`do_constant_folding=True`), because
+the converter's own `FoldConstant` SIGABRTs at fold ~3161/3194 of the full graph;
+`optimization_level=0`; fp16 weights (`model.half()`, RoPE tables cast at the table site); GQA by
+`torch.index_select` on the head axis, because `expand().reshape()` lowers to a
+Shape/ConstantOfShape/Expand ladder the converter refuses and a 5-D broadcast matmul dies in
+`swap_reshape_softmax`. The preflighted risky-op set (Pad/Exp/ConstantOfShape/Shape/Split) is
+empty for the graph this recipe produces.
+
+Padding is the ladder's contract, and it is measured: pad tokens attend to themselves only
+(diagonal-only rows in the additive mask), and a padded run of the fp32 graph reproduces the
+exact run at 398-408 dB, so the pad costs compute and nothing else. On the PC simulator the
+fp16 engine against the fp32 reference sits at 61.0 dB output SNR with argmax agreement
+0.978-0.982, and the simulator step is 1.4 s warm.
+
+The board gate for this sidecar was originally the step run at `--guidance-scale 0.0`, the mode
+the full ladder ships validated: 32 steps of the seq768 engine render the full baseline text to
+whisper-clean audio (parity with the ggml path's own render of the same text, reference and
+seed), at 8.8 s/step against the ggml graph's 26.6 s at the same length (wall 293 s against
+883 s), with the 1.32 GiB seq256 and 1.35 GiB seq768 engines loading in 2.3-3.2 s and peak RSS
+4.9 GiB. The guidance-2.0 rollout is not usable on the full ladder: the fp16 uncond branch
+sits at 26.9 dB against the fp32 reference (the cond branch sits at 60.2 dB), and the diffusion
+decoding is knife-edged at that scale - the fp16 guidance term's noise, doubled by the CFG
+gain, moves enough per-frame argmaxes that the 32-step rollout leaves the speech basin. The
+same collapse is visible on the ggml path itself at a small perturbation: its `--guidance-scale
+-1` render of the same request is noise, while its 0/1/2 renders are clean.
+
+The fix is the front-shard ladder, `prepare_omnivoice_rknn_generator.py --front-k 28`: the
+engine keeps the embeddings and all 28 backbone layers (the fp16 backbone is NOT the noise
+source - the step-0 hidden state it returns sits at 67 dB at every depth probed) and drops the
+final norm, the audio heads and the guidance combine into the engine; the sidecar then hands
+the hidden rows to a host tail graph (the same `build_guided_logits` the ggml path uses, in
+fp32), which returns the guided logits at ~84 dB - 16x under the knife-edge. The tail graph
+replaces the token inputs with one `hidden` input and runs the device-scoring path unchanged,
+so scoring stays where it was. On the same board gate at `--guidance-scale 2.0` the seq768
+front engine renders the baseline text whisper-clean at 8.3-8.5 s/step on the NPU plus about
+0.4 s/step of fp32 CPU tail (wall 286 s), i.e. the full engine's speed with live guidance.
+Front-shard requests run at batch 1 (the packed CFG-pair engine pass writes the host's batch-1
+row layout); batched requests fall back to the ggml graph.
+
+### OmniVoice zero-op generator (rknn_zeroop)
+
+The same front-shard contract, with no compiled engine files at all:
+`omnivoice.exec_plan={"generator":{"impl":"rknn_zeroop"}}` runs the 28-layer backbone through the
+vendor `rknn_matmul_api` zero-op calls (the plain `librknnrt` runtime C API, no converter, no
+per-bucket `.rknn` artifacts, ENGINE_ENABLE_RKNN build only, aarch64-only - non-aarch64 builds
+compile the engine as a stub that fails at `open()`). One fp16 `rknn_matmul` context per
+(layer, shape) is created at geometry time, weights are packed once into the native tiled B
+layout (shared across buckets) and cached on disk under `<model dir>/rknn-zeroop-cache`
+(`AUDIOCPP_RKNN_ZEROOP_CACHE` to override); attention is assembled from vendor tiles per
+(batch, head): QK^T + a host fp32 stable softmax + PV over the full cache width, and the
+self-only step rows (the dLLM canvas mask) take an exact identity on V, zero NPU work. The
+vendor matmul is single-core (`core_mask` is accepted and ignored), so this path is a
+quality/cleanliness variant, not a speed variant of the compiled ladder.
+
+Measured on the board against the compiled front-shard ladder's own dumps: 28-layer
+step/prefill referee SNR 80.6-132.9 dB (the host fp32 softmax is the more precise side), the
+twin-geometry run decays smoothly against the compiled ground truth, and the render is
+whisper-clean Russian at `--guidance-scale 2.0`. Speed (medians over 32 steps; the first step of
+each run pays the geometry-context build): 25.8-26.2 s prefill + ~8.8 s/step at the seq896 twin
+geometry, and at deep shapes (seq1536 bucket) 50.1 s prefill + 22.9 s/step, i.e.
+compiled-ladder parity (23.2 s/step) with no artifact pipeline behind it. First run packs the
+weights (cached after; warm load ~2.8 s, most of it the FNV-1a-64 verification pass over the
+~812 MB of pack files). The cache directory is created when absent, each pack
+file is `[body][FNV-1a-64 trailer]` published via a unique `mkstemp` temp + fsync + rename (a
+crashed write can never pass the warm checks, the trailer catches full-size corruption, temps a
+killed process left behind are swept on the next pack, and any warm miss - missing, truncated,
+checksum-mismatched file or a failed device sync - names the file in the warning and falls back
+to a cold repack), and cache I/O failures are logged as a warning, never fatal - the run just
+repacks. The cache grows ~812 MB per weight fingerprint inside the model dir and is never
+pruned; swapping checkpoints strands the old set.
+
 ## Verified
 
 - Export stage: stepwise-vs-full-decode self-check 111.4 dB at B=64 and 103.7 dB at B=16,
@@ -356,6 +499,66 @@ gate measures the export and not the approximation.
   interior SNR against the runtime's own generator, a padded 128-frame window reproduces the same
   decoded unpadded at 135.1 dB, and the exported ONNX reproduces the torch graph it was traced
   from at 124.6 dB.
+- OmniVoice board stage: the seq768 engine run through the sidecar reproduces the probe-harness
+  engine run of the same step inputs byte for byte, sits at 60.2 dB (cond) / 26.9 dB (uncond)
+  output SNR against the fp32 torch reference on identical step-0 inputs, and renders the
+  baseline voice-clone request clean at guidance 0. Measured on the same request, the engine's
+  cond-minus-uncond guidance term sits at 18.9 dB SNR; the ggml path's own step-0 guidance term
+  (dumped cond/uncond slices, same text/reference/seed) reads -8.3 dB SNR with 0.2% argmax
+  agreement at both q8_0 and fp32 weight precision, i.e. the ggml guidance term is alive and
+  the fp16 engine's uncond branch is the outlier.
+- OmniVoice front-shard stage: the same probe-harness step-0 inputs through the front-28 shard
+  engine land the hidden state at 67 dB (uncond row included: the depth probe reads 67-70 dB at
+  k=7/14/21/28, so the backbone is not the noise source), and the fp32 host tail (final norm +
+  audio heads + guidance combine) returns the g=2.0 guided logits at 84.3 dB output SNR with
+  99.4% argmax agreement. On the board the seq768 front engine renders the same baseline
+  request whisper-clean at `--guidance-scale 2.0` (8.3-8.5 s/step NPU, ~0.4 s/step CPU tail,
+  wall 286 s), and the padded hidden rows gate the shard export at 392-400 dB padded-vs-exact.
+  All five shipped rungs are board-validated at guidance 2.0 on the NPU path (seed 7):
+  seq256/384 with the 5.95 s a.wav reference (the 14 s b.wav reference alone costs ~393
+  prompt tokens, so short rungs need a short reference; a request above a rung's capacity
+  falls back whole to the ggml graph, `rknn.fallback_tokens` in the trace log), seq512 with
+  a 40-char b.wav request, seq1024 with the 141-char baseline (775 tokens); per-step engine
+  time scales with the rung (1.5 s at seq256, 2.4 at 384, 3.4 at 512, 8.4 at 768, 12.2 at
+  1024) and the resident aperture runs 1665 MiB at seq256 to 3644 MiB at seq1024 inside the
+  3900 budget.
+  Streaming works on the shard unchanged (batch 1 per chunk): the baseline text at
+  `--text-chunk-size 60` over the short reference gives TTFB 85.7 s and wall 223.8 s on the
+  NPU path against 125.8 s / 338.0 s on the ggml twin, with whisper-identical transcriptions
+  across the two renders.
+  The step count is a measured speed lever, not a shipped default: the seq768 control request
+  at guidance 2.0 runs wall 464.5 s at the default 32 steps, 344.1 s at
+  `--request-option num_inference_steps=24` (-26%, whisper-identical) and 254.5 s at 16
+  (-45%, whisper drifts one word, `голова` -> `глава`, the sentence is intact); the engine is
+  linear in the count (~11.25 s/step at this rung), so every dropped step is 11 s on the wall.
+- OmniVoice deep-rung probe (negative): seq1536 compiles and runs clean in the PC simulator
+  (55.8 dB hidden SNR, 100% step-0 argmax) and completes 32 board steps at rc=0, but the
+  render is non-speech (whisper tags it music) - the NPU's fp16 attention accumulation
+  collapses at spans the simulator's fp32 accumulation survives. seq2048 cannot execute on
+  this board at all: the slot reports a 4116 MiB resident aperture, i.e. the engine's own
+  mapping crosses the ~4 GB IOVA ceiling below (`failed to allocate IOVA: -12` in the kernel
+  log), `rknn_run` task submission fails on driver 0.9.8 (8377 tasks), and preloading the
+  parked 2.5.0 userspace to work around it panics the kernel (the board net-rebooted). The shipped ladder therefore caps at seq1024; longer requests take the ggml
+  graph (a 1290-token render runs 976 s on ggml, against 286 s for the 775-token request that
+  still fits the shard, so the crossover costs speed, not quality).
+- OmniVoice int8 probe (negative): the seq768 front engine rebuilt with `do_quantization=True`
+  (w8a8, `layer` and `channel` methods, calibration on three real step-0 feeds) returns hidden
+  SNR 2.0/-0.1/1.3 dB (channel: 2.2/-0.0/1.5, the same death) at 21-69% step-0 argmax
+  agreement against the fp32 reference, where the fp16 engine measures 67 dB and 99.4% on the
+  same feeds, so per-tensor and per-channel int8 both kill the shard.
+  `w8a16` is refused by the 2.3.2 converter on rk3588, and `auto_hybrid` needs expand-batch,
+  which the batch-2 CFG-pair graph does not support. The literature remedy for int8 on
+  transformer activations is a randomized Hadamard transform (QuaRot, cf. the rk-llama.cpp
+  `W8A8_HADAMARD` pipeline at KL 0.003), which has to be exported into the ONNX graph, not
+  asked of the converter. That experiment ran: a randomized 1024 Hadamard folded into the
+  export (embeddings/QKV/gate/up by `H`, o/down by `Hᵀ`, norm weights absorbed, a final
+  de-rotation matmul keeps the shard contract; the graph is neutral - 116 dB vs fp32, and an
+  fp16 control build of the rotated graph measures 57-60 dB at argmax 1.0). The w8a8 rebuild
+  of the rotated graph measures 2.1/-0.6 dB - bit for bit the unrotated death. The residual
+  stream was not the binding outlier: per-tensor scales here are set by the unrotated MLP
+  mid (`silu(g)*u`, 3072-wide SwiGLU tails) and by QK^T/P inside attention, and full QuaRot
+  additionally keeps attention in fp16 - per-op dtype the converter cannot express. int8 is
+  closed for this family on the converter path.
 
 
 ## Component execution plans
@@ -366,12 +569,14 @@ the configurable components:
 | Component | Option | Implementations | Artifact roles |
 |---|---|---|---|
 | Piper `decoder` | `piper_tts.exec_plan` | `ggml`, `rknn` | RKNN: required `main` |
-| Piper `duration_encoder` / `duration_flows` | `piper_tts.exec_plan` | `ggml` | None (`backend` may name `cpu`) |
+| Piper `duration_encoder` | `piper_tts.exec_plan` | `ggml`, `rknn` | RKNN: required `main` (comma-separated ladder of per-width engines) |
+| Piper `duration_flows` | `piper_tts.exec_plan` | `ggml` | None (`backend` may name `cpu`) |
 | Kokoro `generator` | `kokoro_tts.exec_plan` | `ggml`, `rknn` | RKNN: required `main` |
-| Qwen3 `speech_decoder` | `qwen3_tts.exec_plan` | `ggml`, `rknn` | RKNN: required `main`, optional `first` |
+| Qwen3 `speech_decoder` | `qwen3_tts.exec_plan` | `ggml`, `rknn` | RKNN: required `main`, optional `first`, `window` |
 | sanoTTS `decoder` | `sanotts.exec_plan` | `default`, `ggml`, `neon` | None |
 | Inflect v2 `decoder` | `inflect_v2.exec_plan` | `ggml`, `rknn` | RKNN: required `main` |
 | CosyVoice3 `flow` | `cosyvoice3.exec_plan` | `ggml`, `rknn` | RKNN: required `main` (comma-separated ladder of per-length engines) |
+| OmniVoice `generator` | `omnivoice.exec_plan` | `ggml`, `rknn` | RKNN: required `main` (comma-separated ladder of per-length engines) |
 
 These options also work with older GGUFs whose embedded specs do not declare
 `exec_plan`; the model validates the plan without requiring a spec override.
@@ -428,6 +633,16 @@ CLI session options carry JSON text. Server configs also accept a JSON object:
 small-batch model, which is what cuts time-to-first-audio. When the RKNN decoder is active the
 ggml decoder weights are not loaded at all, which is where most of the memory saving comes from.
 
+`artifacts.window` switches streaming to the ggml path's window semantics: every event runs a
+full decode of its whole `[left context + new]` window from a zeroed cache (the stateful graph
+again, so `cache_out` is ignored) and the left context's audio is dropped. The stateful default
+voices each token once, which is why it beats the CPU streaming decoder on speed and misses it on
+waveform; the window role re-voices the context and reproduces the CPU streaming function
+per chunk. It costs one engine step of `25 + frames_per_event` tokens per event. Naming the main
+engine (`"window":"vocoder_stateful_64b_fp16.rknn"`) aliases it — the resident B=64 step covers
+the default 25 + 12 window at one resident context; a dedicated smaller export compiled with
+`--codes-length 25+stream_frames_per_event` is cheaper per event. Offline decoding is unaffected.
+
 Piper takes one option and is offline only:
 
 ```bash
@@ -441,6 +656,14 @@ The same option pins the duration stages to the host, with the decoder untouched
 
 ```bash
   --session-option 'piper_tts.exec_plan={"duration_encoder":{"backend":"cpu"},"duration_flows":{"backend":"cpu"}}'
+```
+
+and it moves the duration encoder to the NPU, over a comma-separated ladder of per-width engines
+(the same producer as the decoder, `--encoder`; short chunks pick the narrow engine, chunks wider
+than the ladder stay on the ggml encoder):
+
+```bash
+  --session-option 'piper_tts.exec_plan={"decoder":{"impl":"rknn","artifacts":{"main":"/root/tts-rknn/piper-lessac-w93.rknn"}},"duration_encoder":{"impl":"rknn","artifacts":{"main":"/root/tts-rknn/enc/encoder_n128.rknn,/root/tts-rknn/enc/encoder_n192.rknn"}}}'
 ```
 
 The engine is per voice: a `.rknn` compiled from lessac's latent is validated against the loaded
@@ -489,9 +712,12 @@ model's latent channel count and its samples-per-frame hop at init.
 | offline, RKNN B=64 | 2.17 | 2560 MB | 64.1 |
 | streaming, ggml decoder | 151.2 s | - | 365 |
 | streaming, RKNN 16+64 | 57.7 s, first audio 0.88 s | - | 62.4 |
+| streaming, RKNN 16+64 window (main aliased) | 93.2 s, first chunk 3.07 s | - | 47.9 |
 
 Streaming gains more than offline because the ggml streaming decoder re-voices the left-context
-tokens in every window, while the stateful model voices each token once.
+tokens in every window, while the stateful model voices each token once. The window role buys the
+quality back at that same price: the same run re-voicing every window costs the extra 48 s of
+decoder and lands at 47.4 dB against the ggml streaming render instead of 16.4 dB.
 
 Quality, split by what varies, because the numbers below are not comparable to each other and one
 of the rows is not about the NPU at all:
@@ -501,6 +727,7 @@ of the rows is not about the NPU at all:
 | backend, offline, 185 chars | 27 dB | - |
 | backend, offline, 307 chars | 25.1 dB | 0.9999 |
 | backend, streaming, 307 chars | 16.4 dB | 0.9988 |
+| backend, streaming window, 307 chars | 47.4 dB | - |
 | backend, RKNN B=16 vs B=64 | 57 dB | - |
 | mode, same backend (streaming vs offline), 307 chars | -2.2 dB | 0.187 |
 
@@ -533,6 +760,19 @@ Quality: ggml-vs-RKNN output SNR 24.1 dB global, 40 dB median per 256-sample sli
 drift (best lag 0 samples in every window), and the max sample-to-sample step is unchanged
 (13384 vs 13412), so no seam clicks. The dips are near-silence (LSB noise) and one loud plosive
 onset, i.e. the fp16 noise floor, not the stitching.
+
+The duration encoder ladder is a small, width-limited win, and the width limit is the quality
+story. On a 557-character mixed RU/EN text (8 chunks, 109-459 tokens each), the narrow bins are
+faster than the ggml encoder (63-71 ms vs 84-89 ms at 109-115 tokens, 1.25-1.35x) and the wide
+bin is slower (688-773 ms vs 440-758 ms at 285-373 tokens: 2.9 GB of Toeplitz weights saturate
+DRAM bandwidth), so a `{128,192}` ladder with a ggml fallback above 192 is the shape worth
+shipping: it moves 3 of the 8 chunks and costs nothing on the rest. Per-bin engines score 40-48 dB
+against fp32 on the board (stats and conditioning, n in {17, N-1, N}). Quality: the fp16 engine
+shifts each chunk's duration sum by the sum of its per-token sampling errors, so the drift grows
+with width — ±7% latent frames on the 128-bin chunks (the scale of the flow's own seeded sampling
+noise) against a one-sided −21…−23% on the 384-bin chunks, a 25% tempo shift, audible. GigaAM/
+Whisper transcribe the narrow-bin render and the ggml render to the same text. The wide bins are
+fp16-exact per frame and systematically bad per utterance: keep the ladder narrow.
 
 ### Kokoro, measured on the same board
 
@@ -613,8 +853,9 @@ this is a measured lever, not a shipped default.
 multi-core and the runtime core mask decides. `RKNN_NPU_CORE_AUTO` lets the driver pick, and it
 picks one core for every one of these engines: `/sys/kernel/debug/rknpu/load` stays at
 `Core0: 55%, Core1: 0%, Core2: 0%` for the whole `qwen3_tts` vocoder run and at `Core0: 100%` for
-the smaller ones. All three sidecars therefore ask for `RKNN_NPU_CORE_0_1_2` explicitly and fall
-back to `AUTO` if the driver rejects it (single-core SoCs do). What the mask buys is per engine:
+the smaller ones. All three sidecars therefore ask for `RKNN_NPU_CORE_0_1_2` explicitly (the shared
+`Engine::load`, so the OmniVoice generator inherits the same mask) and fall back to `AUTO` if the
+driver rejects it (single-core SoCs do). What the mask buys is per engine:
 `piper_tts` and `kokoro_tts` get real spread (kokoro Core0 95%, Core1 18%, Core2 19%), and the
 `qwen3_tts` vocoder gets spread too (41/15/16) for 1.8% on the stage (21766 → 21383 ms for 300
 Russian characters, same binary with both masks, greedy). The reason the extra cores buy almost
@@ -644,6 +885,29 @@ max|d| against the CPU render, and the observed NPU-to-NPU spread is of the same
 NPU-to-CPU one (the two Kokoro sine engines differ by 28.2 dB from each other). Not characterized
 here: the per-core fp16 difference itself, which would need the same engine run with a
 single-core mask and the outputs compared.
+
+The zero-op `rknn_matmul_api` in the same library is single-core per matmul, and that is the
+ceiling on any plan to lift GEMMs out of the compiled graph. `rknn_matmul_set_core_mask` rejects
+`RKNN_NPU_CORE_0_1_2` (`Not support core mask: 7, fallback to single core auto mode`), so one matmul
+runs on one core. Measured on this board (30 loops, native layouts, the OmniVoice front-shard
+seq768 shapes at M=1536): fp16 `FLOAT16_TO_FLOAT16` 0.22-0.67 TFLOP/s, int8 `INT8_TO_INT32`
+0.89-1.73 TOPS. A register-level open library that splits a single matmul over all three cores
+reaches 1.6-1.9 TFLOP/s fp16 on the same shapes (about 2.5x), which is where the compiled graph's
+headroom actually is; that library is AGPL-3.0-only and its author declined to dual-license, so the
+vendor single-core matmul is the only legal NPU matmul path, and the compiled-graph engines above
+are the shipped form. int8 through the vendor matmul measures at parity with that open library's
+int8, so int8 buys no hidden speed there, only the usual quantization risk.
+
+That ceiling was then priced end to end: one full OmniVoice layer (QKV/O/MLP GEMMs on the matmul
+API at fp16->fp32, RoPE/softmax/SiLU/residuals on the CPU in fp32, M=1536 CFG-packed, the 64
+attention tiles as 32+32 small GEMMs) runs its NPU side in 137 ms, stage outputs matching the fp32
+torch reference at fp16-GEMM noise (q_rope 36 dB, layer output 21 dB). x28 = 3.9 s/step NPU-only,
+before host cost: NATIVE layout is tiled, not row-major (A `[K1,M,subK]`, B `[N1,K1,subN,subK]`,
+C perf, the official demo's packers), and naive scalar packing plus C unpacking triples the layer
+wall. A tuned port (prepacked weights, vectorized packing, fp16 C for the big-N GEMMs) lands near
+5-6 s/step - about 1.5x over the compiled 8.4 s engine, with the O and down projections (0.32/0.22
+TFLOP/s at K>=2048 single-core) eating 1.8 s of the floor alone. The 2.5x stays locked to the
+AGPL library; the vendor zero-op path is a real but modest lever.
 
 ## The IOVA ceiling, i.e. how big an engine can be
 
@@ -689,6 +953,28 @@ Three consequences for anyone extending this path:
   sidecar that measured them.
 - The failure is at init, so it is cheap to detect and cannot corrupt output: `rknn_init` returns -4
   and dmesg names the byte count.
+
+## Who refused: the versions a failure names
+
+Every `RKNN_*` failure a sidecar reports goes through one formatter, and once any context in the
+process has initialized, the message carries the versions the driver gave it. Measured on this board,
+with the aperture accounting switched off so the ladder pins every rung it declares:
+
+```
+CosyVoice3 flow estimator RKNN: rknn_init failed with code -6 (driver 0.9.8, api 2.3.2 (429f97ae6b@2025-04-09T09:09:27))
+```
+
+The code names what was refused and nobody: `-13` is a target-platform mismatch, `-4` and `-6` are
+the driver refusing an init (the IOVA ceiling above, an aperture overrun here). `api` is the runtime
+library the sidecar links (`librknnrt`), `driver` is the kernel NPU driver, and Rockchip versions
+them apart -- the pair above is a working RK3588 on SDK 2.3.2, not a skew. The third version an
+operator has to line up, the `rknn-toolkit2` that compiled the `.rknn`, is not queryable from the
+board, so this line is the half of the comparison the board can state; the other half is what the
+converter reported when it built the image.
+
+The report is taken from the first context the driver builds (`RKNN_QUERY_SDK_VERSION` is
+per-context) and cached for the ones that fail to build, so the first engine of a process fails
+without it and every failure after it carries it.
 
 ## What this path is not for
 

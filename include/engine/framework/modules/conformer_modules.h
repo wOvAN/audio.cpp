@@ -3,6 +3,7 @@
 #include "engine/framework/core/module.h"
 #include "engine/framework/modules/attention_modules.h"
 #include "engine/framework/modules/linear_module.h"
+#include "engine/framework/modules/feed_forward_modules.h"
 #include "engine/framework/modules/norm_modules.h"
 #include "engine/framework/modules/streaming_conv_modules.h"
 
@@ -64,6 +65,8 @@ private:
     EspnetConv2dSubsampling8Config config_;
 };
 
+enum class SubsamplingMaskPlacement { EveryConvolution, BetweenStages };
+
 struct DepthwiseConvSubsamplingConfig {
     int64_t input_features = 0;
     int64_t output_features = 0;
@@ -72,6 +75,9 @@ struct DepthwiseConvSubsamplingConfig {
     int stride = 2;
     int padding = 1;
     bool use_bias = true;
+    SubsamplingMaskPlacement mask_placement = SubsamplingMaskPlacement::EveryConvolution;
+    // Trim right padding before the projection when the chunk has a fixed output length.
+    std::optional<int64_t> output_frames = std::nullopt;
 };
 
 struct DepthwiseConvSubsamplingStageWeights {
@@ -163,6 +169,9 @@ struct ConformerBlockConfig {
     int64_t right_context = -1;
     int64_t cache_drop_size = 0;
     bool contiguous_glu_gate = false;
+    FeedForwardActivation ffn_activation = FeedForwardActivation::Silu;
+    // Offline relative attention's original ESPnet T-row positional layout.
+    bool legacy_position_layout = false;
 };
 
 struct ConformerBlockWeights {

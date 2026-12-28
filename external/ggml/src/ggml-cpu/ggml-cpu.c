@@ -394,6 +394,18 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_TQ2_1] = {
+        .from_float               = quantize_row_tq2_1,
+        .vec_dot                  = ggml_vec_dot_tq2_1_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_FP8_E4M3] = {
+        .from_float               = quantize_row_fp8_e4m3,
+        .vec_dot                  = ggml_vec_dot_fp8_e4m3_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_TQ2_0] = {
         .from_float               = quantize_row_tq2_0,
         .vec_dot                  = ggml_vec_dot_tq2_0_q8_K,
@@ -514,6 +526,12 @@ static inline void ggml_thread_cpu_relax(void) {
 #elif defined(__x86_64__)
 static inline void ggml_thread_cpu_relax(void) {
     _mm_pause();
+}
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+// MSVC defines _M_X64 / _M_IX86, not __x86_64__, so MSVC builds took the empty
+// fallback below and spun without `pause`. YieldProcessor() emits `pause`.
+static inline void ggml_thread_cpu_relax(void) {
+    YieldProcessor();
 }
 #elif defined(__riscv)
 static inline void ggml_thread_cpu_relax(void) {
@@ -1755,14 +1773,14 @@ static void ggml_compute_forward_mul_mat_acc(
 
 // ggml_compute_forward_snake_1d
 //
-// fused snake activation: y = x + sin(x * alpha)^2 / alpha, alpha broadcast per channel.
-// naive single-threaded reference so the CPU backend stays correct if a graph containing
-// this op is ever run there.
+// fused snake activation: y = x + sin(x * alpha)^2 / alpha, alpha broadcast per channel
+// on i0 or i1. naive single-threaded reference so the CPU backend stays correct if a
+// graph containing this op is ever run there.
 static void ggml_compute_forward_snake_1d(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
-    const struct ggml_tensor * src0 = dst->src[0]; // x [C, T], channels on the fast axis
-    const struct ggml_tensor * src1 = dst->src[1]; // alpha [C, 1]
+    const struct ggml_tensor * src0 = dst->src[0]; // x, channels on i0 or i1
+    const struct ggml_tensor * src1 = dst->src[1]; // alpha [C, 1] or [1, C]
 
     if (params->ith != 0) {
         return;
@@ -1774,23 +1792,32 @@ static void ggml_compute_forward_snake_1d(
     GGML_ASSERT(ggml_is_contiguous(src0));
     GGML_ASSERT(ggml_is_contiguous(src1));
     GGML_ASSERT(ggml_is_contiguous(dst));
-    GGML_ASSERT(src0->ne[2] == 1 && src0->ne[3] == 1);
-    GGML_ASSERT(src1->ne[0] == src0->ne[0] && src1->ne[1] == 1);
+    GGML_ASSERT(src1->ne[2] == 1 && src1->ne[3] == 1);
+    const bool alpha_i1 = src1->ne[0] == 1 && src1->ne[1] == src0->ne[1];
+    GGML_ASSERT(alpha_i1 || (src1->ne[0] == src0->ne[0] && src1->ne[1] == 1));
 
-    const int64_t nc = src0->ne[0];
-    const int64_t nt = src0->ne[1];
+    const int64_t ne0 = src0->ne[0];
+    const int64_t ne1 = src0->ne[1];
+    const int64_t ne2 = src0->ne[2];
+    const int64_t ne3 = src0->ne[3];
 
     const float * x = (const float *) src0->data;
     const float * a = (const float *) src1->data;
     float       * y = (float       *) dst->data;
 
-    for (int64_t t = 0; t < nt; t++) {
-        for (int64_t c = 0; c < nc; c++) {
-            const float av = a[c];
-            const float xv = x[t*nc + c];
-            const float ax = xv * av;
-            const float s  = sinf(ax);
-            y[t*nc + c] = xv + (s*s)/av;
+    for (int64_t i3 = 0; i3 < ne3; i3++) {
+        for (int64_t i2 = 0; i2 < ne2; i2++) {
+            for (int64_t i1 = 0; i1 < ne1; i1++) {
+                for (int64_t i0 = 0; i0 < ne0; i0++) {
+                    const int64_t ic = alpha_i1 ? i1 : i0;
+                    const int64_t i  = ((i3*ne2 + i2)*ne1 + i1)*ne0 + i0;
+                    const float av = a[ic];
+                    const float xv = x[i];
+                    const float ax = xv * av;
+                    const float s  = sinf(ax);
+                    y[i] = xv + (s*s)/av;
+                }
+            }
         }
     }
 }
@@ -2114,6 +2141,26 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_ssm_scan(params, tensor);
             } break;
+        case GGML_OP_SSM_CONV_CAUSAL_SILU:
+            {
+                ggml_compute_forward_ssm_conv_causal_silu(params, tensor);
+            } break;
+        case GGML_OP_CONV_2D_DW_SPARSE:
+            ggml_compute_forward_conv_2d_dw_sparse(params, tensor);
+            break;
+        case GGML_OP_AFFINE:
+            ggml_compute_forward_affine(params, tensor);
+            break;
+        case GGML_OP_GRU_CELL:
+            ggml_compute_forward_gru_cell(params, tensor);
+            break;
+        case GGML_OP_GRU_SCAN:
+            ggml_compute_forward_gru_scan(params, tensor);
+            break;
+        case GGML_OP_SSM_SCAN_MAMBA1:
+            {
+                ggml_compute_forward_ssm_scan_mamba1(params, tensor);
+            } break;
         case GGML_OP_WIN_PART:
             {
                 ggml_compute_forward_win_part(params, tensor);
@@ -2379,6 +2426,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_SIGMOID:
                 case GGML_UNARY_OP_HARDSWISH:
                 case GGML_UNARY_OP_HARDSIGMOID:
+                case GGML_UNARY_OP_RSQRT:
                 case GGML_UNARY_OP_EXP:
                 case GGML_UNARY_OP_SOFTPLUS:
                 case GGML_UNARY_OP_EXPM1:
@@ -2393,6 +2441,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
 
                 case GGML_UNARY_OP_GELU:
                 case GGML_UNARY_OP_GELU_ERF:
+                case GGML_UNARY_OP_GELU_ERF_APPROX:
                 case GGML_UNARY_OP_GELU_QUICK:
                 case GGML_UNARY_OP_SILU:
                 case GGML_UNARY_OP_XIELU:
@@ -2515,6 +2564,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
+        case GGML_OP_SSM_CONV_CAUSAL_SILU:
+        case GGML_OP_AFFINE:
+        case GGML_OP_CONV_2D_DW_SPARSE:
+        case GGML_OP_GRU_CELL:
+        case GGML_OP_GRU_SCAN:
+        case GGML_OP_SSM_SCAN_MAMBA1:
             {
                 n_tasks = n_threads;
             } break;

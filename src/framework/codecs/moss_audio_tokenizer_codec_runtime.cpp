@@ -964,6 +964,7 @@ struct MossAudioTokenizerEncoder::Impl {
         cache->graph = ggml_new_graph_custom(cache->graph_ctx.get(), 131072, false);
         ggml_build_forward_expand(cache->graph, hidden.tensor);
 
+        debug::timing_log_context_reservation("moss.audio_tokenizer.encode.graph", cache->graph_ctx.get());
         cache->gallocr.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
         if (cache->gallocr == nullptr ||
             !ggml_gallocr_reserve(cache->gallocr.get(), cache->graph) ||
@@ -1073,7 +1074,7 @@ MossAudioTokenizerCodes MossAudioTokenizerEncoder::encode(const MossAudioTokeniz
     }
 
     core::set_backend_threads(impl_->backend, impl_->threads);
-    const ggml_status status = ggml_backend_graph_compute(impl_->backend, graph.graph);
+    const ggml_status status = core::compute_backend_graph(impl_->backend, graph.graph);
     ggml_backend_synchronize(impl_->backend);
     if (status != GGML_STATUS_SUCCESS) {
         throw std::runtime_error("MOSS codec encoder forward graph compute failed");
@@ -1223,6 +1224,7 @@ struct MossAudioTokenizerDecoder::Impl {
         cache->graph = ggml_new_graph_custom(cache->graph_ctx.get(), 131072, false);
         ggml_build_forward_expand(cache->graph, cache->output);
         cache->attention_cache.build_forward_expand(cache->graph);
+        debug::timing_log_context_reservation("moss.audio_tokenizer.decode_stream.graph", cache->graph_ctx.get());
         cache->gallocr.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
         if (!cache->gallocr || !ggml_gallocr_reserve(cache->gallocr.get(), cache->graph) ||
             !ggml_gallocr_alloc_graph(cache->gallocr.get(), cache->graph)) {
@@ -1326,6 +1328,7 @@ struct MossAudioTokenizerDecoder::Impl {
         cache->graph = ggml_new_graph_custom(cache->graph_ctx.get(), 131072, false);
         ggml_build_forward_expand(cache->graph, hidden.tensor);
 
+        debug::timing_log_context_reservation("moss.audio_tokenizer.decode.graph", cache->graph_ctx.get());
         cache->gallocr.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
         if (cache->gallocr == nullptr ||
             !ggml_gallocr_reserve(cache->gallocr.get(), cache->graph) ||
@@ -1425,7 +1428,7 @@ MossAudioTokenizerAudio MossAudioTokenizerDecoder::decode_stream(const MossAudio
         ggml_backend_tensor_set(mask.tensor, mask.host.data(), 0, mask.host.size() * sizeof(float));
     }
     core::set_backend_threads(impl_->backend, impl_->threads);
-    if (ggml_backend_graph_compute(impl_->backend, graph.graph) != GGML_STATUS_SUCCESS) {
+    if (core::compute_backend_graph(impl_->backend, graph.graph) != GGML_STATUS_SUCCESS) {
         throw std::runtime_error("MOSS codec streaming decoder graph compute failed");
     }
     graph.attention_cache.commit_outputs(impl_->backend);
@@ -1526,7 +1529,7 @@ MossAudioTokenizerAudio MossAudioTokenizerDecoder::decode(const MossAudioTokeniz
 
     const auto compute_start = std::chrono::steady_clock::now();
     core::set_backend_threads(impl_->backend, impl_->threads);
-    const ggml_status status = ggml_backend_graph_compute(impl_->backend, graph.graph);
+    const ggml_status status = core::compute_backend_graph(impl_->backend, graph.graph);
     ggml_backend_synchronize(impl_->backend);
     if (collect_timing) {
         graph_compute_ms = engine::debug::elapsed_ms(compute_start);

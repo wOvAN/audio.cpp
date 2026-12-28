@@ -1,11 +1,13 @@
 #pragma once
 
+#include "config.h"
 #include "engine/community_models/echo_tts/config.h"
 #include "engine/framework/assets/resource_bundle.h"
 #include "engine/framework/model_spec/metadata.h"
 #include "engine/framework/runtime/cache_slots.h"
 #include "engine/framework/runtime/session_base.h"
 #include "engine/framework/codecs/fish_dac_codec_runtime.h"
+#include "engine/framework/io/disk_cache.h"
 
 #include <memory>
 #include <optional>
@@ -86,12 +88,15 @@ private:
     std::shared_ptr<const engine::model_spec::ModelContract> contract_;
     std::unique_ptr<EchoDiTRuntime> dit_;
     std::unique_ptr<engine::codecs::FishDacCodecRuntime> codec_;
+    EchoCfgMode cfg_mode_ = EchoCfgMode::Independent;
     int64_t reference_max_samples_ = 0;
     bool mem_saver_ = false;
     std::vector<float> speaker_latent_;
     int64_t speaker_frames_ = 0;
     runtime::CacheSlots<EchoReferenceIdentity, EchoPreparedSpeaker, EchoReferenceIdentityEqual>
         reference_cache_;
+    std::unique_ptr<io::DiskCache> reference_disk_cache_;
+    std::optional<uint64_t> reference_encoder_identity_;
 };
 
 }  // namespace engine::models::echo_tts

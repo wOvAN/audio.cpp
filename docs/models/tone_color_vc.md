@@ -1,5 +1,8 @@
 # Tone Color VC
 
+> [!WARNING]
+> If SOXR is unavailable, a built-in resampler is used. Output may differ from the SOXR path.
+
 Tone Color VC is the standalone tone color converter from OpenVoice V2.
 It converts source speech to the speaker in a reference recording.
 The standalone converter includes its reference encoder, flow model, and waveform
@@ -15,7 +18,7 @@ audiocpp_cli --task vc --family tone_color_vc \
 ```
 
 The output is mono, 22,050 Hz audio. Inputs are mixed down to mono. Other sample
-rates require libsoxr; otherwise resample the input WAVs to 22,050 Hz first.
+rates prefer SOXR, with a warning and the built-in sinc fallback when it is unavailable.
 Conversion is offline. No separate watermark model is applied.
 
 F32 and F16 packages are available. F16 keeps biases and normalization vectors
@@ -36,7 +39,19 @@ in F32. F32 remains the default; F16 is the smaller alternative.
 | `seed` | integer >= -1 | `1234` | Sampling seed. |
 | `temperature` | number >= 0 | `0.3` | Posterior noise scale, called `tau` upstream. Zero disables posterior sampling noise. |
 
-There are no model-specific session or load options.
+## Session Options
+
+With `ENGINE_ENABLE_NEON=ON` on AArch64, select the complete CPU NEON
+HiFi-GAN decoder with:
+
+```bash
+--backend cpu --session-option 'tone_color_vc.exec_plan={"decoder":{"impl":"neon"}}'
+```
+
+The NEON decoder owns its execution plan, buffers, and worker team. The
+default `{}` keeps GGML execution. Encoders and flow are unchanged. This
+option also works with older embedded specs. There are no model-specific load
+options.
 
 ## Server
 
@@ -82,7 +97,7 @@ and obtain the [OpenVoice source](https://github.com/myshell-ai/OpenVoice).
 Build `audiocpp_gguf`, then run:
 
 ```bash
-python tests/tone_color_vc/convert_gguf.py \
+python tools/gguf/tone_color_vc_convert.py \
   --upstream /path/to/OpenVoice \
   --checkpoint-dir /path/to/OpenVoiceV2/converter \
   --output models/Tone-Color-VC-GGUF/tone-color-vc-f32.gguf

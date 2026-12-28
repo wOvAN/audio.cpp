@@ -1,18 +1,22 @@
 #include "engine/models/qwen3_tts/session.h"
 
+#include "engine/framework/core/attention_fallback.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/rknn/engine.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/text/chunking.h"
 #include "engine/models/qwen3_tts/prompt_tts_custom_voice.h"
 #include "engine/models/qwen3_tts/prompt_tts_voice_design.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace engine::models::qwen3_tts {
@@ -23,7 +27,7 @@ constexpr int64_t kDefaultTextChunkSize = 8192;
 
 // Text chunking splits the talker, not the vocoder: with `qwen3_tts.stitch_decode=true` every
 // chunk's codes are concatenated and voiced in one decode pass. Voicing per chunk re-voices the
-// whole voice-clone reference once per chunk (`decode_and_trim_reference` prepends it and trims it
+// whole voice-clone reference once per chunk (the session prepends it and trims it
 // back off), pads every chunk's tail up to a full 64-token group, and zeroes the stateful
 // conv/KV cache at every chunk boundary. Measured on RK3588, 300 Russian characters, voice-clone
 // reference 22.5 s: voicing per chunk at `--text-chunk-size 60` runs the vocoder 7 times for
@@ -46,14 +50,6 @@ void append_speech_codes(Qwen3SpeechCodes & dst, const Qwen3SpeechCodes & src) {
     dst.frames += src.frames;
 }
 
-runtime::AudioBuffer decode_stitched(const Qwen3SpeechTokenizerDecoderRuntime & decoder,
-                                     const Qwen3SpeechCodes * reference_codes,
-                                     const Qwen3SpeechCodes & codes) {
-    return reference_codes != nullptr
-        ? decoder.decode_and_trim_reference(*reference_codes, codes)
-        : decoder.decode(codes);
-}
-
 std::shared_ptr<const Qwen3TTSAssets> require_assets(std::shared_ptr<const Qwen3TTSAssets> assets) {
     if (assets == nullptr) {
         throw std::runtime_error("Qwen3 TTS session requires assets");
@@ -68,7 +64,7 @@ Qwen3TTSGenerationOptions generation_options_from_request_impl(
     options.max_new_tokens = config.max_new_tokens;
     if (const auto value = runtime::parse_int_option(request.options, {"max_tokens"})) {
         if (*value <= 0) {
-            throw std::runtime_error("Qwen3 TTS max_tokens must be positive");
+            throw runtime::InvalidRequestError("Qwen3 TTS max_tokens must be positive");
         }
         options.max_new_tokens = *value;
     }
@@ -100,25 +96,25 @@ Qwen3TTSGenerationOptions generation_options_from_request_impl(
         options.subtalker_top_p = *value;
     }
     if (options.do_sample && options.temperature <= 0.0F) {
-        throw std::runtime_error("Qwen3 TTS temperature must be positive when sampling");
+        throw runtime::InvalidRequestError("Qwen3 TTS temperature must be positive when sampling");
     }
     if (options.top_k < 0) {
-        throw std::runtime_error("Qwen3 TTS top_k must be non-negative");
+        throw runtime::InvalidRequestError("Qwen3 TTS top_k must be non-negative");
     }
     if (options.top_p < 0.0F || options.top_p > 1.0F) {
-        throw std::runtime_error("Qwen3 TTS top_p must be in [0, 1]");
+        throw runtime::InvalidRequestError("Qwen3 TTS top_p must be in [0, 1]");
     }
     if (options.repetition_penalty <= 0.0F) {
-        throw std::runtime_error("Qwen3 TTS repetition_penalty must be positive");
+        throw runtime::InvalidRequestError("Qwen3 TTS repetition_penalty must be positive");
     }
     if (options.subtalker_do_sample && options.subtalker_temperature <= 0.0F) {
-        throw std::runtime_error("Qwen3 TTS subtalker_temperature must be positive when sampling");
+        throw runtime::InvalidRequestError("Qwen3 TTS subtalker_temperature must be positive when sampling");
     }
     if (options.subtalker_top_k < 0) {
-        throw std::runtime_error("Qwen3 TTS subtalker_top_k must be non-negative");
+        throw runtime::InvalidRequestError("Qwen3 TTS subtalker_top_k must be non-negative");
     }
     if (options.subtalker_top_p < 0.0F || options.subtalker_top_p > 1.0F) {
-        throw std::runtime_error("Qwen3 TTS subtalker_top_p must be in [0, 1]");
+        throw runtime::InvalidRequestError("Qwen3 TTS subtalker_top_p must be in [0, 1]");
     }
     options.seed = runtime::parse_u32_option(request.options, {"seed"})
         .value_or(runtime::random_u32_seed());
@@ -149,6 +145,7 @@ core::BackendConfig voice_prompt_backend_config(const runtime::SessionOptions & 
     // Voice-clone prompt codes are discrete argmax outputs; keep this stage on CPU so CUDA TF32 math
     // cannot change the reference prompt that the main talker conditions on.
     config.type = core::BackendType::Cpu;
+    config.impl.clear();
     return config;
 }
 
@@ -166,25 +163,81 @@ bool stitch_decode_from_options(const runtime::SessionOptions & options) {
     return false;
 }
 
-Qwen3TTSPerfMode perf_mode_from_options(const runtime::SessionOptions & options) {    if (const auto value = runtime::find_option(options.options, {"qwen3_tts.perf_mode"})) {
-        if (*value == "off" || *value == "standard") {
-            return Qwen3TTSPerfMode::Standard;
-        }
-        if (*value == "flash_attention") {
-            return Qwen3TTSPerfMode::FlashAttention;
-        }
-        throw std::runtime_error("Invalid qwen3_tts.perf_mode: " + *value);
-    }
-    return Qwen3TTSPerfMode::Standard;
-}
+struct PerfSettings {
+    // Unset selects manual prefill with contiguous-K/V flash cached decoding.
+    std::optional<core::AttentionPreference> attention = std::nullopt;
+    bool packed_projections = false;
+    bool optimized_kv_cache_write = false;
+    ggml_type kv_cache_type = GGML_TYPE_F32;
+    int64_t kv_cache_alignment = 1;
+    bool stateful_decoder = false;
+    engine::assets::TensorStorageType conv_weight_type = engine::assets::TensorStorageType::F32;
+};
 
-bool source_contains_q8_tensor(const assets::TensorSource & source) {
-    for (const auto & tensor : source.tensors()) {
-        if (assets::tensor_storage_type_for_dtype(tensor.dtype) == assets::TensorStorageType::Q8_0) {
-            return true;
-        }
+struct PerfPreset {
+    std::string_view name;
+    PerfSettings defaults;
+};
+
+constexpr std::array<PerfPreset, 3> kPerfPresets{{
+    {"off", {}},
+    {"flash_attention", {core::AttentionPreference::Flash}},
+    {"cuda_perf", {core::AttentionPreference::Flash, true, true, GGML_TYPE_F16, 256, true,
+                    engine::assets::TensorStorageType::F16}},
+}};
+
+PerfSettings perf_settings_from_options(const runtime::SessionOptions & options) {
+    auto name = runtime::find_option(options.options, {"qwen3_tts.perf_mode"}).value_or("off");
+    if (name == "standard") {
+        name = "off";
     }
-    return false;
+    const auto preset = std::find_if(kPerfPresets.begin(), kPerfPresets.end(),
+        [&](const auto & entry) { return entry.name == name; });
+    if (preset == kPerfPresets.end()) {
+        throw std::runtime_error("Invalid qwen3_tts.perf_mode: " + name);
+    }
+    auto settings = preset->defaults;
+    if (const auto value = runtime::find_option(options.options, {"qwen3_tts.attention"})) {
+        settings.attention = *value == "mixed"
+            ? std::nullopt
+            : std::optional{core::parse_attention_preference(*value, "qwen3_tts.attention")};
+    }
+    if (const auto value = runtime::find_option(options.options, {"qwen3_tts.packed_projections"})) {
+        settings.packed_projections = runtime::parse_bool_option(*value, "qwen3_tts.packed_projections");
+    }
+    if (const auto value = runtime::find_option(options.options, {"qwen3_tts.kv_cache_write"})) {
+        if (*value != "standard" && *value != "optimized") {
+            throw std::runtime_error("qwen3_tts.kv_cache_write must be standard or optimized");
+        }
+        settings.optimized_kv_cache_write = *value == "optimized";
+    }
+    if (const auto value = runtime::find_option(options.options, {"qwen3_tts.kv_cache_type"})) {
+        if (*value != "f32" && *value != "f16") {
+            throw std::runtime_error("qwen3_tts.kv_cache_type must be f32 or f16");
+        }
+        settings.kv_cache_type = *value == "f16" ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    }
+    settings.kv_cache_alignment = runtime::parse_i64_option(
+        options.options, {"qwen3_tts.talker_kv_cache_alignment"}).value_or(settings.kv_cache_alignment);
+    if (settings.kv_cache_alignment <= 0) {
+        throw std::runtime_error("qwen3_tts.talker_kv_cache_alignment must be positive");
+    }
+    if (const auto value = runtime::find_option(options.options, {"qwen3_tts.stream_decoder"})) {
+        if (*value != "windowed" && *value != "stateful") {
+            throw std::runtime_error("qwen3_tts.stream_decoder must be windowed or stateful");
+        }
+        settings.stateful_decoder = *value == "stateful";
+    }
+    debug::trace_log_scalar("qwen3_tts.perf_mode", name);
+    debug::trace_log_scalar("qwen3_tts.packed_projections", settings.packed_projections);
+    debug::trace_log_scalar("qwen3_tts.kv_cache_write",
+        std::string_view(settings.optimized_kv_cache_write ? "optimized" : "standard"));
+    debug::trace_log_scalar("qwen3_tts.kv_cache_type",
+        std::string_view(settings.kv_cache_type == GGML_TYPE_F16 ? "f16" : "f32"));
+    debug::trace_log_scalar("qwen3_tts.talker_kv_cache_alignment", settings.kv_cache_alignment);
+    debug::trace_log_scalar("qwen3_tts.stream_decoder",
+        std::string_view(settings.stateful_decoder ? "stateful" : "windowed"));
+    return settings;
 }
 
 std::size_t voice_prompt_cache_slots_from_options(const runtime::SessionOptions & options) {
@@ -288,14 +341,27 @@ Qwen3TTSSession::Qwen3TTSSession(
     std::shared_ptr<const Qwen3TTSAssets> assets)
     : RuntimeSessionBase(options),
       task_(task),
-      assets_(require_assets(std::move(assets))),
+      assets_(apply_qwen3_tts_lora(require_assets(std::move(assets)), options.options)),
       mem_saver_(mem_saver_from_options(options)),
       stitch_decode_(stitch_decode_from_options(options)),
-      perf_mode_(perf_mode_from_options(options)),
       text_tokenizer_(assets_),
       talker_(assets_->config.talker),
       voice_prompt_context_(voice_prompt_backend_config(options)),
       voice_prompt_cache_(voice_prompt_cache_slots_from_options(options)) {
+    const auto perf = perf_settings_from_options(options);
+    const auto activation_type = runtime::find_option(options.options,
+        {"qwen3_tts.activation_type"}).value_or("f32");
+    if (activation_type != "f32" && activation_type != "bf16")
+        throw std::runtime_error("qwen3_tts.activation_type must be f32 or bf16");
+    debug::trace_log_scalar("qwen3_tts.activation_type", activation_type);
+
+    conv_weight_storage_type_ = perf.conv_weight_type;
+    const bool flash_attention = perf.attention && core::resolve_flash_attention(
+        execution_context().backend(), assets_->config.talker.head_dim, *perf.attention);
+    const auto attention_mode = !perf.attention ? Qwen3TTSPerfMode::MixedAttention
+        : flash_attention ? Qwen3TTSPerfMode::FlashAttention : Qwen3TTSPerfMode::Standard;
+    debug::trace_log_scalar("qwen3_tts.attention",
+        std::string_view(!perf.attention ? "mixed" : flash_attention ? "flash" : "eager"));
     talker_graph_arena_bytes_ = runtime::parse_size_mb_option(
         options.options, {"qwen3_tts.talker_graph_arena_mb"}, talker_graph_arena_bytes_);
     speech_encoder_graph_arena_bytes_ = runtime::parse_size_mb_option(
@@ -337,20 +403,20 @@ Qwen3TTSSession::Qwen3TTSSession(
         "qwen3_tts.exec_plan",
         {{"speech_decoder", "ggml",
           {{"ggml", {options.backend.type}, {}, {}},
-           {"rknn", {}, {"main"}, {"first"}}}}});
+           {"rknn", {}, {"main"}, {"first", "window"}}}}});
     const auto & decoder_plan = exec_plan.at("speech_decoder");
+    std::string rknn_model_path, rknn_first_path, rknn_window_path;
     if (decoder_plan.impl == "rknn") {
         const auto & model_dir = assets_->resources.model_directory();
-        rknn_decoder_.model_path = engine::rknn::resolve_engine_path(
+        rknn_model_path = engine::rknn::resolve_engine_path(
             decoder_plan.artifacts.at("main"), model_dir);
         if (const auto first = decoder_plan.artifacts.find("first"); first != decoder_plan.artifacts.end()) {
-            rknn_decoder_.first_model_path = engine::rknn::resolve_engine_path(first->second, model_dir);
+            rknn_first_path = engine::rknn::resolve_engine_path(first->second, model_dir);
         }
-    }
-    if (perf_mode_ == Qwen3TTSPerfMode::FlashAttention &&
-        (!source_contains_q8_tensor(*assets_->model_weights) ||
-         !source_contains_q8_tensor(*assets_->speech_tokenizer_weights))) {
-        throw std::runtime_error("qwen3_tts.perf_mode=flash_attention is supported only with Q8_0 GGUF weights");
+        if (const auto window = decoder_plan.artifacts.find("window");
+            window != decoder_plan.artifacts.end()) {
+            rknn_window_path = engine::rknn::resolve_engine_path(window->second, model_dir);
+        }
     }
     for (const auto & [key, _] : options.options) {
         if (key.rfind("qwen3_tts.", 0) == 0 &&
@@ -362,6 +428,8 @@ Qwen3TTSSession::Qwen3TTSSession(
             key != "qwen3_tts.code_predictor_constant_context_mb" &&
             key != "qwen3_tts.speech_decoder_constant_context_mb" &&
             key != "qwen3_tts.weight_type" &&
+            key != "qwen3_tts.lora" &&
+            key != "qwen3_tts.lora_scale" &&
             key != "qwen3_tts.conv_weight_type" &&
             key != "qwen3_tts.talker_weight_type" &&
             key != "qwen3_tts.speech_encoder_weight_type" &&
@@ -369,34 +437,54 @@ Qwen3TTSSession::Qwen3TTSSession(
             key != "qwen3_tts.voice_prompt_cache_slots" &&
             key != "qwen3_tts.exec_plan" &&
             key != "qwen3_tts.perf_mode" &&
+            key != "qwen3_tts.attention" &&
+            key != "qwen3_tts.activation_type" &&
+            key != "qwen3_tts.packed_projections" &&
+            key != "qwen3_tts.kv_cache_write" &&
+            key != "qwen3_tts.talker_kv_cache_alignment" &&
+            key != "qwen3_tts.kv_cache_type" &&
+            key != "qwen3_tts.stream_decoder" &&
             key != "qwen3_tts.stitch_decode" &&
             key != "qwen3_tts.mem_saver") {
             throw std::runtime_error("unknown Qwen3 TTS session option: " + key);
         }
     }
+    auto talker_backend = options.backend;
+    talker_backend.threads = std::max(1, talker_backend.threads);
     talker_weights_ = talker_.create_weights_runtime(
         assets_,
-        options.backend.type,
-        options.backend.device,
-        std::max(1, options.backend.threads),
+        talker_backend,
         talker_graph_arena_bytes_,
         talker_constant_context_bytes_,
         code_predictor_constant_context_bytes_,
         talker_weight_storage_type_,
-        perf_mode_);
+        attention_mode,
+        perf.kv_cache_alignment,
+        perf.packed_projections,
+        perf.kv_cache_type,
+        perf.optimized_kv_cache_write, activation_type == "bf16");
     talker_step_ = talker_.create_step_runtime(
         talker_weights_,
         assets_->config.talker.max_position_embeddings,
         assets_->config.max_new_tokens);
-    speech_decoder_ = std::make_unique<Qwen3SpeechTokenizerDecoderRuntime>(
-        assets_,
-        execution_context(),
-        speech_decoder_graph_arena_bytes_,
-        speech_decoder_constant_context_bytes_,
-        speech_decoder_weight_storage_type_,
-        conv_weight_storage_type_,
-        perf_mode_,
-        rknn_decoder_);
+    const auto tokenizer_config = assets_->resources.parse_json("speech_tokenizer_config");
+    const auto decoder_config = codecs::parse_qwen3_audio_tokenizer_decoder_config(tokenizer_config);
+    speech_decoder_code_groups_ = decoder_config.num_quantizers;
+    if (decoder_plan.impl == "rknn") {
+        if (perf.stateful_decoder) {
+            throw std::runtime_error("qwen3_tts.stream_decoder=stateful requires the GGML speech decoder");
+        }
+        rknn_decoder_ = std::make_unique<RknnSpeechDecoder>(
+            rknn_model_path, rknn_first_path, rknn_window_path,
+            decoder_config.num_quantizers, decoder_config.head_dim,
+            decoder_config.sliding_window, decoder_config.rope_theta);
+    } else {
+        speech_decoder_ = std::make_unique<codecs::Qwen3SpeechTokenizerDecoderRuntime>(
+            assets_->speech_tokenizer_weights, decoder_config, execution_context(),
+            speech_decoder_graph_arena_bytes_, speech_decoder_constant_context_bytes_,
+            speech_decoder_weight_storage_type_, conv_weight_storage_type_,
+            attention_mode == Qwen3TTSPerfMode::FlashAttention, perf.stateful_decoder);
+    }
     if (assets_->config.variant == Qwen3TTSVariant::Base &&
         task_.task != runtime::VoiceTaskKind::Tts &&
         task_.task != runtime::VoiceTaskKind::VoiceCloning) {
@@ -411,20 +499,22 @@ Qwen3TTSSession::Qwen3TTSSession(
         throw std::runtime_error("Qwen3 custom voice model only supports the Tts task");
     }
     if (assets_->config.variant == Qwen3TTSVariant::Base) {
-        speech_encoder_ = std::make_unique<Qwen3SpeechTokenizerEncoderRuntime>(
-            assets_,
+        speech_encoder_ = std::make_unique<codecs::Qwen3SpeechTokenizerEncoderRuntime>(
+            assets_->speech_tokenizer_weights,
             voice_prompt_context_,
             speech_encoder_graph_arena_bytes_,
             speech_encoder_weight_storage_type_,
             conv_weight_storage_type_,
-            perf_mode_);
+            core::resolve_flash_attention(voice_prompt_context_.backend(), 64,
+                perf.attention.value_or(core::AttentionPreference::Eager)),
+            codecs::parse_qwen3_audio_tokenizer_encoder_config(tokenizer_config));
         speaker_encoder_ = std::make_unique<Qwen3TTSEcapaTdnnEncoderRuntime>(
             assets_,
             voice_prompt_context_,
             speaker_encoder_graph_arena_bytes_,
             conv_weight_storage_type_);
     }
-    if (!rknn_decoder_.model_path.empty()) {
+    if (rknn_decoder_ != nullptr) {
         // The NPU decoder voices the speech decoder, so the ggml decoder's weights are
         // never loaded. The speech-tokenizer tensor source is one resident blob opened for
         // the whole model, and a source frees only the ranges it hands out, so the
@@ -467,6 +557,57 @@ void Qwen3TTSSession::reset_stream_state() {
     stream_audio_.reset();
 }
 
+runtime::AudioBuffer Qwen3TTSSession::decode_speech(
+    const Qwen3SpeechCodes & codes, const Qwen3SpeechCodes * reference) const {
+    if (reference != nullptr) {
+        const auto & reference_codes = *reference;
+        const auto & generated_codes = codes;
+        if (reference_codes.code_groups != generated_codes.code_groups) {
+            throw std::runtime_error("Qwen3 speech decoder reference/generated code group mismatch");
+        }
+        if (reference_codes.frames < 0 || generated_codes.frames < 0 || reference_codes.code_groups <= 0) {
+            throw std::runtime_error("Qwen3 speech decoder reference/generated code shape is invalid");
+        }
+        if (reference_codes.frames > std::numeric_limits<int64_t>::max() - generated_codes.frames) {
+            throw std::runtime_error("Qwen3 speech decoder combined frame count is too large");
+        }
+        Qwen3SpeechCodes combined;
+        combined.frames = reference_codes.frames + generated_codes.frames;
+        combined.code_groups = reference_codes.code_groups;
+        if (combined.frames > std::numeric_limits<int64_t>::max() / combined.code_groups) {
+            throw std::runtime_error("Qwen3 speech decoder combined code count is too large");
+        }
+        const int64_t combined_code_count = combined.frames * combined.code_groups;
+        if (static_cast<uint64_t>(combined_code_count) > std::numeric_limits<size_t>::max()) {
+            throw std::runtime_error("Qwen3 speech decoder combined code count exceeds host size limits");
+        }
+        combined.codes.reserve(static_cast<size_t>(combined_code_count));
+        combined.codes.insert(combined.codes.end(), reference_codes.codes.begin(), reference_codes.codes.end());
+        combined.codes.insert(combined.codes.end(), generated_codes.codes.begin(), generated_codes.codes.end());
+        auto audio = decode_speech(combined);
+        if (reference_codes.frames > std::numeric_limits<int64_t>::max() / codecs::Qwen3SpeechTokenizerDecoderRuntime::kSamplesPerFrame) {
+            throw std::runtime_error("Qwen3 speech decoder reference sample count is too large");
+        }
+        const int64_t cut = reference_codes.frames * codecs::Qwen3SpeechTokenizerDecoderRuntime::kSamplesPerFrame;
+        if (static_cast<uint64_t>(cut) > audio.samples.size()) {
+            throw std::runtime_error("Qwen3 speech decoder reference trim is out of range");
+        }
+        audio.samples.erase(audio.samples.begin(), audio.samples.begin() + static_cast<std::ptrdiff_t>(cut));
+        return audio;
+    }
+    if (rknn_decoder_ == nullptr) return speech_decoder_->decode(codes);
+    if (codes.frames <= 0 || codes.code_groups != speech_decoder_code_groups_) {
+        throw std::runtime_error("Qwen3 speech decoder received invalid codec shape");
+    }
+    if (static_cast<int64_t>(codes.codes.size()) != codes.frames * codes.code_groups) {
+        throw std::runtime_error("Qwen3 speech decoder codec payload size mismatch");
+    }
+    const auto started = Clock::now();
+    auto samples = rknn_decoder_->decode(codes.codes.data(), codes.frames, codes.code_groups);
+    debug::timing_log_scalar("qwen3_tts.speech_decoder.rknn.decode_ms", engine::debug::elapsed_ms(started));
+    return runtime::AudioBuffer{codecs::Qwen3SpeechTokenizerDecoderRuntime::kSampleRate, 1, std::move(samples)};
+}
+
 runtime::AudioBuffer Qwen3TTSSession::generate_audio(
     const Qwen3TalkerPrefill & prefill,
     const Qwen3TTSGenerationOptions & options,
@@ -480,9 +621,7 @@ runtime::AudioBuffer Qwen3TTSSession::generate_audio(
         const auto codes = talker_step_->generate(prefill, options, options.repetition_penalty);
         talker_ms += engine::debug::elapsed_ms(talker_start);
         const auto decoder_start = Clock::now();
-        auto audio = reference_codes != nullptr
-            ? speech_decoder_->decode_and_trim_reference(*reference_codes, codes.generated_codes)
-            : speech_decoder_->decode(codes.generated_codes);
+        auto audio = decode_speech(codes.generated_codes, reference_codes);
         decoder_ms += engine::debug::elapsed_ms(decoder_start);
         return audio;
     }
@@ -491,20 +630,40 @@ runtime::AudioBuffer Qwen3TTSSession::generate_audio(
     config.policy = stream_policy;
     config.frames_per_chunk = static_cast<size_t>(stream_frames);
     config.frame_width = static_cast<size_t>(assets_->config.talker.num_code_groups);
-    config.left_context_frames = Qwen3SpeechTokenizerDecoderRuntime::kLeftContextFrames;
+    config.left_context_frames = codecs::Qwen3SpeechTokenizerDecoderRuntime::kLeftContextFrames;
     stream_audio_.begin(config,
         [&](const runtime::StreamingAudioWindow<int32_t> & window) {
             Qwen3SpeechCodes codes;
             codes.code_groups = static_cast<int64_t>(window.frame_width);
             codes.frames = static_cast<int64_t>(window.frames());
             codes.codes.assign(window.data, window.data + window.frames() * window.frame_width);
-            return speech_decoder_->decode_stream_chunk(codes, window.left_frames, stream_frames);
+            if (rknn_decoder_ == nullptr) {
+                return speech_decoder_->decode_stream_chunk(codes, window.left_frames, stream_frames);
+            }
+            if (stream_frames <= 0 || window.left_frames > codecs::Qwen3SpeechTokenizerDecoderRuntime::kLeftContextFrames ||
+                codes.frames <= static_cast<int64_t>(window.left_frames) ||
+                codes.frames - static_cast<int64_t>(window.left_frames) > stream_frames ||
+                codes.code_groups != speech_decoder_code_groups_) {
+                throw std::runtime_error("Qwen3 streaming speech decoder received invalid codec shape");
+            }
+            const auto begin = Clock::now();
+            auto samples = rknn_decoder_->step(codes.codes.data(), window.left_frames,
+                codes.frames - window.left_frames, codes.code_groups, false);
+            debug::timing_log_scalar("qwen3_tts.speech_decoder.rknn.chunk_ms", engine::debug::elapsed_ms(begin));
+            return runtime::AudioBuffer{codecs::Qwen3SpeechTokenizerDecoderRuntime::kSampleRate, 1, std::move(samples)};
         }, stream_event_sink(), reference_codes ? reference_codes->codes : std::vector<int32_t>{},
-        // Stateful decoders (RKNN) carry history in a cache instead of a left
+        // Stateful decoders carry history in a cache instead of a left
         // context window: the controller resets it per utterance and drains the
-        // sub-group tail once at the end. No-ops on the ggml path.
-        [this] { speech_decoder_->reset_stream(); },
-        [this] { return speech_decoder_->flush_stream(); });
+        // sub-group tail once at the end. No-ops on the windowed GGML path.
+        [this] {
+            if (rknn_decoder_ != nullptr) rknn_decoder_->reset();
+            else speech_decoder_->reset_stream();
+        },
+        [this] {
+            return runtime::AudioBuffer{codecs::Qwen3SpeechTokenizerDecoderRuntime::kSampleRate, 1, rknn_decoder_ != nullptr
+                ? rknn_decoder_->step(nullptr, 0, 0, speech_decoder_code_groups_, true)
+                : std::vector<float>{}};
+        });
     const auto talker_start = Clock::now();
     talker_step_->generate(prefill, options, options.repetition_penalty,
         [&](const std::vector<int32_t> & frame) { stream_audio_.push(frame); });
@@ -523,7 +682,7 @@ runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & req
     const int64_t stream_frames = streaming
         ? runtime::parse_int_option(request.options, {"stream_frames_per_event"}).value_or(12) : 0;
     if (streaming && stream_frames <= 0) {
-        throw std::runtime_error("Qwen3 TTS stream_frames_per_event must be positive");
+        throw runtime::InvalidRequestError("Qwen3 TTS stream_frames_per_event must be positive");
     }
     const auto stream_policy = streaming
         ? runtime::parse_streaming_audio_chunk_policy(
@@ -562,7 +721,7 @@ runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & req
         }
         if (stitch_decode_ && stream_frames == 0) {
             const auto decoder_start = Clock::now();
-            merged_audio = decode_stitched(*speech_decoder_, nullptr, codes);
+            merged_audio = decode_speech(codes);
             decoder_ms += engine::debug::elapsed_ms(decoder_start);
         }
         release_talker_cached_step_graph.release();
@@ -603,7 +762,7 @@ runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & req
         }
         if (stitch_decode_ && stream_frames == 0) {
             const auto decoder_start = Clock::now();
-            merged_audio = decode_stitched(*speech_decoder_, nullptr, codes);
+            merged_audio = decode_speech(codes);
             decoder_ms += engine::debug::elapsed_ms(decoder_start);
         }
         release_talker_cached_step_graph.release();
@@ -663,9 +822,7 @@ runtime::TaskResult Qwen3TTSSession::synthesize(const runtime::TaskRequest & req
         // whole utterance instead of once per text chunk, and the stateful vocoder cache runs
         // continuously across the chunk boundaries.
         const auto decoder_start = Clock::now();
-        merged_audio = decode_stitched(*speech_decoder_,
-                                       reference_codes ? &*reference_codes : nullptr,
-                                       codes);
+        merged_audio = decode_speech(codes, reference_codes ? &*reference_codes : nullptr);
         decoder_ms += engine::debug::elapsed_ms(decoder_start);
     }
     release_talker_cached_step_graph.release();
@@ -802,6 +959,20 @@ Qwen3TTSRequest Qwen3TTSSession::make_request(const runtime::TaskRequest & reque
             }
         }
         out.custom_voice = std::move(custom_voice);
+    }
+    if (const auto value = runtime::find_option(request.options, {"text_conditioning_mode"})) {
+        if (*value == "prefill") {
+            out.text_conditioning_mode = Qwen3TextConditioningMode::Prefill;
+        } else if (*value == "incremental") {
+            out.text_conditioning_mode = Qwen3TextConditioningMode::Incremental;
+        } else {
+            throw runtime::InvalidRequestError("text_conditioning_mode must be prefill or incremental");
+        }
+        // The ICL prompt always interleaves text with the reference codes, and the VoiceDesign and
+        // CustomVoice prompts always prefill the text.
+        if (!out.voice_clone.has_value() || out.voice_clone->mode != Qwen3VoiceCloneMode::SpeakerEmbeddingOnly) {
+            throw runtime::InvalidRequestError("text_conditioning_mode applies only to Base voice cloning with x_vector_only_mode=true");
+        }
     }
     return out;
 }

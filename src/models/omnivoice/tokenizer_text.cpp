@@ -1,9 +1,15 @@
 #include "engine/models/omnivoice/tokenizer_text.h"
 
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/tokenizers/llama_bpe.h"
+#include "engine/framework/text/preparation.h"
 
+#include <cstddef>
+#include <limits>
+#include <memory>
 #include <regex>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace engine::models::omnivoice {
@@ -36,8 +42,24 @@ OmniVoiceTextTokenizer::OmniVoiceTextTokenizer(std::shared_ptr<const OmniVoiceAs
     impl_ = load_impl(*assets);
 }
 
+std::string OmniVoiceTextTokenizer::normalize_nfc(std::string_view text) {
+    if (text.empty()) {
+        return {};
+    }
+    if (text.size() > static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+        throw runtime::InvalidRequestError("OmniVoice text is too large to normalize");
+    }
+    // tokenizer.json declares an NFC normalizer; apply it like Hugging Face tokenizers does.
+    namespace tn = engine::text::normalization;
+    try {
+        return tn::normalize_unicode(text, tn::UnicodeForm::NFC);
+    } catch (const std::invalid_argument & error) {
+        throw runtime::InvalidRequestError(std::string("OmniVoice ") + error.what());
+    }
+}
+
 std::vector<int32_t> OmniVoiceTextTokenizer::encode(const std::string & text) const {
-    return impl_->tokenizer->encode(text);
+    return impl_->tokenizer->encode(normalize_nfc(text));
 }
 
 std::vector<int32_t> OmniVoiceTextTokenizer::encode_with_nonverbal_tags(const std::string & text) const {

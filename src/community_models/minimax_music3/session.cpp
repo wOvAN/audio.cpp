@@ -3,10 +3,10 @@
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/io/filesystem.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/model.h"
 #include "engine/framework/runtime/options.h"
 
-#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <stdexcept>
@@ -23,6 +23,30 @@ using Clock = std::chrono::steady_clock;
 constexpr const char * kFamily = "minimax_music3";
 constexpr size_t kDefaultGraphArenaBytes = 32ull * 1024ull * 1024ull;
 constexpr size_t kDefaultWeightContextBytes = 32ull * 1024ull * 1024ull;
+
+MiniMaxMusic3PerfOptions perf_options_from_session(
+    const runtime::SessionOptions & options, core::BackendType backend, int64_t context_length) {
+    const auto name = runtime::find_option(options.options, {"minimax_music3.perf_mode"}).value_or("off");
+    MiniMaxMusic3PerfOptions settings;
+    if (name == "cuda_perf") {
+        settings.implicit_gemm = true;
+        if (core::uses_ggml_cuda_or_hip_backend(backend) || backend == core::BackendType::Vulkan) {
+            settings.kv_cache_alignment = 256;
+        } else if (backend == core::BackendType::Metal) {
+            settings.kv_cache_alignment = 64;
+        }
+    } else if (name != "off") {
+        throw std::runtime_error("Invalid minimax_music3.perf_mode: " + name);
+    }
+    settings.kv_cache_alignment = runtime::parse_positive_i64_option(
+        options.options, {"minimax_music3.kv_cache_alignment"}, settings.kv_cache_alignment);
+    if (settings.kv_cache_alignment > context_length) {
+        throw runtime::InvalidRequestError("minimax_music3.kv_cache_alignment exceeds the AR context length");
+    }
+    debug::trace_log_scalar("minimax_music3.perf_mode", name);
+    debug::trace_log_scalar("minimax_music3.kv_cache_alignment", settings.kv_cache_alignment);
+    return settings;
+}
 
 std::shared_ptr<const MiniMaxMusic3Assets> require_assets(std::shared_ptr<const MiniMaxMusic3Assets> assets) {
     if (assets == nullptr) {
@@ -151,6 +175,8 @@ runtime::ModelCliInterface minimax_music3_cli_interface() {
         {"minimax_music3.weight_context_mb", "int", "Weight context size in MiB.", false, "32", "1"},
         {"minimax_music3.mem_saver", "bool", "Load large generation stages only while they are needed to reduce peak VRAM.", false, "true"},
         {"minimax_music3.pipeline_overlap", "bool", "Overlap AR decoding with per-chunk condition/flow/vocoder work on a second backend stream. Requires mem_saver=false; combining with mem_saver=true is an error. Long requests and nondefault chunk hops use the sequential pipeline.", false, "false"},
+        {"minimax_music3.perf_mode", "off|cuda_perf", "cuda_perf requests backend-specific KV alignment, implicit GEMM where supported and F16 temporal DAC filters with native storage on any backend. Explicit settings take precedence.", false, "off"},
+        {"minimax_music3.kv_cache_alignment", "int", "AR KV capacity and attention prefix alignment in tokens. Defaults to 1 (disabled). With cuda_perf, CUDA, MUSA, HIP and Vulkan use 256, Metal uses 64 and other backends keep 1. Explicit values override the preset. Alignment can change sampled tokens.", false, std::nullopt, "1"},
     };
     return out;
 }
@@ -213,7 +239,8 @@ MiniMaxMusic3Session::MiniMaxMusic3Session(
         weight_context_bytes,
         weight_type,
         memory_saver,
-        pipeline_overlap);
+        pipeline_overlap,
+        perf_options_from_session(this->options(), execution_context().backend_type(), assets_->config.qwen.max_position_embeddings));
 }
 
 MiniMaxMusic3Session::~MiniMaxMusic3Session() = default;
@@ -275,19 +302,19 @@ MiniMaxMusic3Request MiniMaxMusic3Session::parse_request(const runtime::TaskRequ
         out.ensemble_takes = *value;
     }
     if (out.ensemble_takes < 1 || out.ensemble_takes > 16) {
-        throw std::runtime_error("MiniMax Music 3 ensemble_takes must be in [1, 16]");
+        throw runtime::InvalidRequestError("MiniMax Music 3 ensemble_takes must be in [1, 16]");
     }
     if (const auto value = runtime::parse_i64_option(request.options, {"ensemble_prefix_frames"})) {
         out.ensemble_prefix_frames = *value;
     }
     if (out.ensemble_prefix_frames < 0) {
-        throw std::runtime_error("MiniMax Music 3 ensemble_prefix_frames must be non-negative");
+        throw runtime::InvalidRequestError("MiniMax Music 3 ensemble_prefix_frames must be non-negative");
     }
     if (const auto value = runtime::parse_i64_option(request.options, {"flow_chunk_hop_frames"})) {
         out.flow_chunk_hop_frames = *value;
     }
     if (out.flow_chunk_hop_frames < 0) {
-        throw std::runtime_error("MiniMax Music 3 flow_chunk_hop_frames must be non-negative");
+        throw runtime::InvalidRequestError("MiniMax Music 3 flow_chunk_hop_frames must be non-negative");
     }
     return out;
 }
@@ -350,6 +377,24 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_minimax_music3_loader() {
     public:
         std::string family() const override {
             return kFamily;
+        }
+
+        runtime::PackageLoadTarget resolve_package_load(const assets::ModelPackage & package) const override {
+            runtime::PackageLoadTarget out{kFamily, package.root, {}, {}};
+            if (package.format == "gguf") {
+                for (const auto & file : package.files) {
+                    if (file.extension() != ".gguf") continue;
+                    const auto name = file.filename().string();
+                    if (name.rfind("language_model_", 0) == 0) {
+                        out.session_options.emplace("minimax_music3.language_model_gguf", file.generic_string());
+                    } else if (name.rfind("rvq_depth_decoder_", 0) == 0) {
+                        out.session_options.emplace("minimax_music3.rvq_depth_decoder_gguf", file.generic_string());
+                    } else if (name.rfind("transformer_", 0) == 0) {
+                        out.session_options.emplace("minimax_music3.flow_transformer_gguf", file.generic_string());
+                    }
+                }
+            }
+            return out;
         }
 
         bool can_load(const runtime::ModelLoadRequest & request) const override {

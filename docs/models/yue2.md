@@ -43,6 +43,57 @@ The default session loads `yue2-3b-q8_0.gguf` for the main AR/NAR model and
 | Lyrics input | `--lyrics`; `--text` is accepted as a fallback |
 | Style input | `--request-option style=<prompt>` |
 
+## RS-FTW 4.6B
+
+[YuE2-RS-FTW-4.6B](https://huggingface.co/goldhub/YuE2-RS-FTW-4.6B)
+uses the same architecture with 38 layers instead of 28. It uses the `yue2`
+family and the existing VAE. Each RS-FTW GGUF contains the backbone, F16 VAE,
+tokenizer and configuration. No separate VAE or sidecar files are required.
+
+```bash
+./build/debug/bin/audiocpp_cli \
+  --task gen --family yue2 \
+  --model models/Yue2-3B-GGUF/rs-ftw-4.6b/yue2-rs-ftw-4.6b-q8_0.gguf \
+  --backend cuda --threads 8 --log \
+  --lyrics "[Verse]\nMorning sunlight fills the room." \
+  --request-option style="English, acoustic pop, warm lead vocal" \
+  --request-option cot=off \
+  --request-option guidance_scale=2.4 \
+  --request-option lyrics_guidance_scale=1.6 \
+  --out song.wav
+```
+
+`guidance_scale` controls music/style guidance. Optional
+`lyrics_guidance_scale` controls the additional influence of lyrics. Separate
+guidance uses three decoder streams: unconditional, style-only and full lyrics.
+It requires more KV memory and compute than single guidance. Omit the lyrics
+scale, or set both scales equal, to retain the existing single-guidance path.
+The same option is available for the original 3B checkpoint.
+
+Convert the upstream snapshot and reuse the existing audio.cpp VAE:
+
+```bash
+python tools/gguf/yue2_convert.py \
+  --backbone /path/to/YuE2-RS-FTW-4.6B \
+  --model-name yue2-rs-ftw-4.6b \
+  --vae-gguf /path/to/Yue2-3B-GGUF/yue2-vae-f16.gguf \
+  --output /path/to/Yue2-3B-GGUF/rs-ftw-4.6b \
+  --model-type q8_0 --single-file
+```
+
+For [RS-FTW 4.6B v2](https://huggingface.co/goldhub/YuE2-RS-FTW-4.6B_v2),
+point `--backbone` at the v2 snapshot, use `--model-name yue2-rs-ftw-4.6b-v2`
+and set `--output` to `/path/to/Yue2-3B-GGUF/rs-ftw-4.6b-v2`. Both upstream
+releases use the same filenames. Keep their snapshots in separate directories.
+To run v2, use the CLI example above with
+`--model models/Yue2-3B-GGUF/rs-ftw-4.6b-v2/yue2-rs-ftw-4.6b-v2-q8_0.gguf`.
+
+The reused VAE's sibling `sidecars/yue2-vae-config.json` supplies its configuration.
+Use `--model-type bf16 --overwrite` to add the original-precision backbone.
+
+The RS-FTW weights use CC BY-NC-SA 4.0. Original YuE2-3B adapters need layer-index
+remapping before use with the expanded checkpoint.
+
 ## Component Selection
 
 Select the BF16 main model:
@@ -74,6 +125,118 @@ Select the F32 VAE:
 ```
 
 The component paths are relative to `--model`; absolute paths are rejected.
+
+### VAE-RS x3
+
+[YuE2-VAE-RS x3](https://huggingface.co/goldhub/YuE2-VAE-RS-x3) is an optional
+decoder upgrade that accepts the same YuE2 latents. It adds residual units before
+upsampling and in each decoder block. The backbone and Standard encoder are unchanged.
+
+Convert an upstream `*-full.safetensors` checkpoint, which includes the encoder:
+
+```bash
+python tools/gguf/yue2_vae_rs_convert.py \
+  --input /path/to/YuE2-VAE-RS-x3_v1-full.safetensors \
+  --output models/Yue2-3B-GGUF/vae-rs-x3-v1/yue2-vae-rs-x3-v1-f32.gguf
+```
+
+The converter also writes `sidecars/yue2-vae-config.json` beside that GGUF.
+Keep the component and its sidecar together. Select it for an existing YuE2
+package with:
+
+```bash
+--session-option yue2.vae_gguf=vae-rs-x3-v1/yue2-vae-rs-x3-v1-f32.gguf \
+--session-option yue2.vae_weight_type=native
+```
+
+The selected component's sidecar supplies the decoder unit counts, output padding,
+and 60 latent frames of tile context on each side. Its default tile core is 750
+frames. `yue2.vae_tile_frames` changes the core without reducing that context.
+The x3 package preserves F32 weights and emits exactly 1920 stereo samples per
+latent frame. Existing Standard packages retain their architecture and output length.
+Weights are licensed under CC BY-NC 4.0.
+
+### VAE-RS 256 (U1 + D256)
+
+Use the [VAE-RS checkpoints](https://huggingface.co/goldhub/YuE2-VAE-RS-x3/tree/main/VAE-RS)
+to build a separate F32 component. The full x3 checkpoint supplies only the
+Standard encoder. Keep the generated sidecar with the component.
+
+```bash
+python tools/gguf/yue2_vae_rs_convert.py \
+  --input VAE-RS/YuE2-VAE-RS-x3_v1-full.safetensors \
+  --u1 VAE-RS/YuE2-VAE-RS-U1_v1_165K.safetensors \
+  --d256 VAE-RS/YuE2-VAE-RS-D256_v1_60K.safetensors \
+  --output models/Yue2-3B-GGUF/vae-rs256/yue2-vae-rs256-f32.gguf
+```
+
+Select the component relative to the model directory or the standalone GGUF's
+parent directory.
+
+```bash
+--session-option yue2.vae_gguf=vae-rs256/yue2-vae-rs256-f32.gguf \
+--session-option yue2.vae_weight_type=native
+```
+
+U1 processes the entire sequence before D256 decodes tiles with 64 frames of
+context on each side. Output remains 48 kHz stereo. For comparisons with the
+upstream F32 decoder on CUDA, set `NVIDIA_TF32_OVERRIDE=0` before launching
+the process. This disables TF32 for the entire process.
+
+## Performance Controls
+
+Defaults preserve the existing generation path, except on SYCL, which starts from `sycl_perf`. To enable a performance preset:
+
+```bash
+--session-option yue2.perf_mode=cuda_perf
+```
+
+| Session option | Default (`off`) | `cuda_perf` | `sycl_perf` |
+|---|---|---|---|
+| `yue2.packed_projections` | `false` | `true` | `true` |
+| `yue2.kv_cache_alignment` | `1` | `256` | `256` |
+| `yue2.mem_saver` | `true` | `false` | `false` |
+| `yue2.vae_weight_type` | Shared `weight_type`, otherwise `native` | Unchanged | Unchanged |
+| `yue2.vae_tile_frames` | Model configuration (normally `1024`) | Model configuration capped at `512` | Model configuration |
+| `yue2.attention` | `auto` | `auto` (unchanged) | `auto` (unchanged) |
+| `yue2.nar_window_frames` | `0` | `0` | `1024` |
+| `yue2.nar_overlap_frames` | `0` | `0` | `64` |
+| `yue2.nar_prefix_cache` | `false` | `false` | `true` |
+| `yue2.compact_kv` | `false` | `false` | `true` |
+
+Packing combines AR QKV and gate/up projections without changing their weight
+dtype. KV alignment pads AR cache capacity without changing the refill boundary.
+With `mem_saver=false`, AR/NAR runtimes and cached graphs remain session-owned
+between requests instead of being released after their stages. This can
+substantially increase peak VRAM. Packing, aligned attention and different VAE
+tile boundaries can change numerical results. The preset does not change weight dtype.
+
+Each control can be set independently of the preset. Explicit session options
+override preset values, including `false` and `1`. For example, retain the other
+preset settings but release stages between requests:
+
+```bash
+--session-option yue2.perf_mode=cuda_perf \
+--session-option yue2.mem_saver=true
+```
+
+`vae_tile_frames` is the latent core length; the model's halo is unchanged.
+`attention` controls NAR attention only; AR already uses flash attention.
+The `cuda_perf` preset is tuned for CUDA but is not backend-gated, and neither are the `sycl_perf` controls.
+
+NAR attention cost grows with the square of the chunk length. `nar_window_frames`
+caps the chunk length, so a song is rendered as several short chunks.
+Consecutive chunks solve the same slice of the global noise over
+`nar_overlap_frames` frames and are crossfaded linearly in latent space. Windowing
+changes the output, because each chunk no longer attends to the frames of the others.
+`nar_prefix_cache` computes the AR state of the prompt once instead of once per
+chunk and reuses it unrounded, so the state of each chunk is computed from the same
+values as without the cache. `compact_kv` starts with a smaller AR KV capacity
+(1024 ABC tokens; 1792 semantic tokens, or 4096 once the prompt reaches 3000
+tokens) because decode attention scans the whole capacity. A song that outgrows it
+refills, so the capacity and the refill points change numerics.
+
+On SYCL (`--backend sycl`, see [docs/build/sycl.md](../build/sycl.md)), AR KV storage is F16 as on CUDA, HIP and Vulkan, and `perf_mode` defaults to `sycl_perf`; pass `yue2.perf_mode=off` to run without it. The cached CFG attention windows that `kv_cache_alignment` enables remain CUDA-only.
 
 ## AR and NAR LoRA
 
@@ -117,8 +280,8 @@ scale; other layouts apply their alpha/rank metadata when present. There is
 no per-token adapter computation. AR adapters leave NAR and VAE weights unchanged.
 Merged AR tensors are cached in CPU memory in their upload dtype for the session,
 so later requests skip merging. Only one dtype per adapted tensor is retained;
-unloading the session frees the cache. AR weights are still released from VRAM
-before VAE decoding.
+unloading the session frees the cache. By default (`mem_saver=true`), AR weights
+are still released from VRAM before VAE decoding.
 Use the BF16 main GGUF for the closest match to the original weights. Loading
 onto Q8/Q4 bases merges into dequantized weights and requantizes the result;
 it is not equivalent to merging into the original BF16 model first.
@@ -175,6 +338,17 @@ the result panel, and the CLI writes `score.abc` when `--out-dir` is set:
 ```
 
 ## Semantic Token Export
+
+In the WebUI, open **Score and semantic codes** to export codes or load a
+`semantic.json` file from ACE Music or YuE2. Loading complete codes selects
+`cot=off`. Clear any ABC input before rendering.
+
+To render a complete sequence from [ACE Music](ace_music.md#render-with-yue2),
+pass `--request-option semantic_codes_file=/path/to/semantic.json` with the
+original lyrics and style. YuE2 sets `cot=off` and skips ABC and semantic
+sampling. The supplied frames determine duration. The acoustic stage still
+uses AR prefill for conditioning. For continuation, use `semantic_prefix_file`
+instead. Complete codes cannot be combined with a prefix or ABC score.
 
 Set `export_semantic=true` to attach the semantic stage output as a `semantic`
 artifact (`application/vnd.yue2.semantic+json`). The payload is a flat JSON
@@ -325,6 +499,8 @@ script for it.
 | `abc_file` | path | empty | ABC score file; requires `cot=melody` or `cot=full`. |
 | `nar_noise_file` | raw float32 file | empty | Provide a noise file for NAR generation, shaped `[frames,64]`. |
 | `export_semantic` | `true`, `false` | `false` | Attach the semantic token stream as a `semantic` artifact. |
+| `semantic_codes` | JSON array of codec indices | empty | Render exactly these frames without continuation. |
+| `semantic_codes_file` | path | empty | Read the complete sequence from a JSON file. Mutually exclusive with `semantic_codes`. |
 | `semantic_prefix` | JSON array of codec indices | empty | Inline semantic frames to force at the start of the music stream. |
 | `semantic_prefix_file` | path | empty | File holding the same JSON array; ignored when `semantic_prefix` is set. |
 | `guidance_scale` | `0..20` | see description | Semantic classifier-free guidance scale. Default follows the upstream route defaults. Omitted defaults to 1.01 with cot=off, otherwise 1.0. |
@@ -374,13 +550,21 @@ checkpoint does not override them.
 | `yue2.vae_graph_arena_mb` | MiB integer >= 1 | `32` | VAE decode graph arena size. |
 | `yue2.attention` | `auto`, `flash`, `eager` | `auto` | NAR acoustic-flow attention kernel. `auto` uses flash, except on Volta/Turing CUDA GPUs (missing MMA kernels) and Intel Vulkan GPUs (eager measured 2.2x faster) where it uses eager; explicit `flash` / `eager` override the probe. The AR decode path always uses flash. |
 | `yue2.attention_tile_rows` | integer | `0` | Query rows per tile in eager NAR attention. Nonpositive values select automatic tiling to keep each tile's score matrix under 3 GiB. A song whose scores already fit runs as one tile. Positive values set the query-row budget per tile. Ignored by the flash kernel. |
+| `yue2.perf_mode` | `off`, `cuda_perf`, `sycl_perf` | `sycl_perf` on SYCL, otherwise `off` | Performance preset; see Performance Controls. Explicit controls override preset values. |
+| `yue2.packed_projections` | boolean | `false`; `true` with `cuda_perf` or `sycl_perf` | Pack AR QKV and gate/up projections without changing weight dtype. |
+| `yue2.kv_cache_alignment` | integer >= 1 | `1`; `256` with `cuda_perf` or `sycl_perf` | Align AR KV capacity; values above 1 also use cached CUDA CFG attention windows of this size. May use more memory and change numerics. |
+| `yue2.mem_saver` | boolean | `true`; `false` with `cuda_perf` or `sycl_perf` | Release AR/NAR runtimes and VAE graphs after generation. |
+| `yue2.vae_tile_frames` | integer >= 1 | Model configuration; capped at `512` with `cuda_perf` | VAE latent core frames per tile, with unchanged halo. Explicit values override the preset cap. |
+| `yue2.nar_window_frames` | integer >= 0 | `0`; `1024` with `sycl_perf` | Longest NAR chunk in frames. `0` uses the largest chunk the context allows. |
+| `yue2.nar_overlap_frames` | integer >= 0 | `0`; `64` with `sycl_perf` | Frames consecutive NAR windows share and crossfade in latent space. Must be below `yue2.nar_window_frames`. |
+| `yue2.nar_prefix_cache` | boolean | `false`; `true` with `sycl_perf` | Compute the AR state of the prompt once and reuse it for every NAR chunk. |
+| `yue2.compact_kv` | boolean | `false`; `true` with `sycl_perf` | Size the AR KV for the expected stage length and refill as needed. |
 
 ## Parity Probes
 
 The parity probes compare the port against tensors dumped from the Python
 reference without adding reference-only inputs to the request surface. Build
-them with `-DENGINE_BUILD_TESTS=ON` (or `-DENGINE_BUILD_EXTENDED_TESTS=ON` /
-`-DENGINE_BUILD_MODEL_TESTS=ON`).
+them with `-DENGINE_BUILD_MODEL_TESTS=ON`.
 
 | Probe | Reference dump | Compares |
 |---|---|---|

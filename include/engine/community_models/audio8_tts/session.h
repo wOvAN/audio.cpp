@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/model_spec/metadata.h"
+#include <chrono>
 #include "engine/framework/runtime/cache_slots.h"
 #include "engine/framework/runtime/session.h"
 #include "engine/framework/runtime/session_base.h"
@@ -71,6 +72,8 @@ private:
         const Audio8TtsRequest & request,
         const Audio8TtsPrompt & prompt) const;
     void initialize_streaming_request(const runtime::TaskRequest & request);
+    std::optional<runtime::StreamEvent> next_incremental_event();
+    void finish_segment();
     runtime::AudioBuffer synthesize_stream_chunk(size_t chunk_index);
 
     runtime::TaskSpec task_;
@@ -89,8 +92,13 @@ private:
     std::optional<std::string> stream_language_;
     runtime::AudioBuffer stream_merged_audio_;
     size_t stream_chunk_index_ = 0;
+    std::chrono::steady_clock::time_point stream_wall_start_{};
     bool stream_started_ = false;
     bool stream_has_reference_ = false;
+    bool incremental_streaming_ = false;
+    bool segment_started_ = false;
+    bool stream_mem_saver_ = false;
+    size_t stream_event_index_ = 0;
 };
 
 }  // namespace engine::models::audio8_tts

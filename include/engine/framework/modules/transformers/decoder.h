@@ -4,7 +4,9 @@
 #include "engine/framework/modules/attention/types.h"
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/norm_modules.h"
+#include "engine/framework/modules/positional_modules.h"
 
+#include <array>
 #include <optional>
 #include <vector>
 
@@ -70,6 +72,9 @@ struct DecoderActivationCastPolicy {
     bool after_mlp_silu = false;
     bool after_mlp_mul = false;
     bool after_output = false;
+    // Qwen rounds normalized activations before applying the norm weight.
+    std::optional<ggml_type> norm_intermediate_type = std::nullopt;
+    std::optional<ggml_type> rope_intermediate_type = std::nullopt;
 };
 
 struct DecoderAttentionPolicy {
@@ -80,6 +85,11 @@ struct DecoderAttentionPolicy {
     // False routes flash branches through repeat-KV + matmul/softmax for GPUs
     // without a flash kernel (e.g. CUDA sm70). True preserves historical behavior.
     bool allow_flash_attention = true;
+    // Return the prefix+new K/V concatenation the attention already built. Off
+    // by default: callers that feed it back would otherwise rebuild it.
+    bool prefix_state_returns_full_kv = false;
+    // Apply FATTN_KQ_MAX_OFFSET in Vulkan scalar/CM1 Flash Attention to raise FP16 numerator headroom.
+    bool vulkan_kq_max_offset = false;
 };
 
 struct DecoderStaticCachePolicy {
@@ -89,6 +99,8 @@ struct DecoderStaticCachePolicy {
 
 struct DecoderMLPPolicy {
     DecoderMLPMode mode = DecoderMLPMode::Exact;
+    // Preserve large SwiGLU activations when projecting from F32 into Q4_0 weights.
+    bool vulkan_q4_0_down_f32_input = false;
 };
 
 struct DecoderRuntimePolicy {
@@ -113,6 +125,16 @@ struct DecoderLayerConfig {
     bool use_qk_norm = true;
     DecoderActivationCastPolicy activation_cast;
     DecoderRuntimePolicy runtime;
+    // Opt-in attention scale override. Nullopt preserves the legacy
+    // 1/sqrt(head_dim) softmax/scale factor on every attention path.
+    std::optional<float> attention_scale = std::nullopt;
+    // Opt-in residual multiplier. The legacy plain addition is preserved at
+    // 1.0; other values compute residual + scale * branch_output once after
+    // the attention output projection and once after the MLP down projection.
+    float residual_scale = 1.0f;
+    // Complete rotary configuration. When supplied, this owns the rotary
+    // settings; otherwise the legacy theta/type/rounding fields are used.
+    std::optional<RoPEConfig> rope = std::nullopt;
 };
 
 struct DecoderMLPWeights {
@@ -132,6 +154,8 @@ struct DecoderLayerWeights {
     // Optional per-frequency RoPE divisors (head_dim / 2), used by Llama-3
     // scaling and compatible checkpoints.
     std::optional<core::TensorValue> rope_frequency_factors;
+    // Input factors for separate Q, K, V and output projections.
+    std::array<std::optional<core::TensorValue>, 4> attention_input_factors{};
 };
 
 struct DecoderLayerOutputs {
@@ -189,9 +213,27 @@ public:
         const core::TensorValue & cache_slot,
         const core::TensorValue & attention_mask) const;
 
+    // Builds only the static-cache write for a layer whose hidden output has
+    // no consumer, expanding the cache update tensors into the graph.
+    void build_with_static_cache_write_only(
+        core::ModuleBuildContext & ctx,
+        ggml_cgraph * graph,
+        const core::TensorValue & input,
+        const core::TensorValue & positions,
+        const DecoderLayerWeights & weights,
+        const core::TensorValue & cache_key,
+        const core::TensorValue & cache_value,
+        const std::optional<core::TensorValue> & cache_slot) const;
+
     static const core::ModuleSchema & static_schema() noexcept;
 
 private:
+    enum class StaticCacheBuildMode {
+        Tail,
+        Block,
+        WriteOnly,
+    };
+
     DecoderLayerOutputs build_static_cache_impl(
         core::ModuleBuildContext & ctx,
         ggml_cgraph * graph,
@@ -201,8 +243,8 @@ private:
         const core::TensorValue & cache_key,
         const core::TensorValue & cache_value,
         const std::optional<core::TensorValue> & cache_slot,
-        const core::TensorValue & attention_mask,
-        bool block) const;
+        const core::TensorValue * attention_mask,
+        StaticCacheBuildMode mode) const;
     DecoderLayerConfig config_;
 };
 
@@ -223,6 +265,9 @@ struct DecoderStackConfig {
     bool use_qk_norm = true;
     DecoderActivationCastPolicy activation_cast;
     DecoderRuntimePolicy runtime;
+    std::optional<float> attention_scale = std::nullopt;
+    float residual_scale = 1.0f;
+    std::optional<RoPEConfig> rope = std::nullopt;
 };
 
 DecoderLayerConfig decoder_layer_config_from_stack(const DecoderStackConfig & config);

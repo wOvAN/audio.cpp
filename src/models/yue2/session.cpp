@@ -6,6 +6,8 @@
 #include "engine/framework/io/filesystem.h"
 #include "engine/framework/runtime/options.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <stdexcept>
@@ -47,6 +49,81 @@ engine::assets::TensorStorageType parse_weight_type(
         });
 }
 
+struct PerfSettings {
+    bool packed_projections = false;
+    int64_t kv_cache_alignment = 1;
+    bool mem_saver = true;
+    int64_t vae_tile_frames = 0;
+    int64_t nar_window_frames = 0;
+    int64_t nar_overlap_frames = 0;
+    bool nar_prefix_cache = false;
+    bool compact_kv = false;
+};
+
+struct PerfPreset {
+    std::string_view name;
+    PerfSettings defaults;
+};
+
+constexpr std::array<PerfPreset, 3> kPerfPresets{{
+    {"off", {}},
+    {"cuda_perf", {true, 256, false, 512}},
+    {"sycl_perf", {true, 256, false, 0, 1024, 64, true, true}},
+}};
+
+PerfSettings perf_settings_from_options(
+    const runtime::SessionOptions & options,
+    int64_t model_vae_tile_frames,
+    core::BackendType backend) {
+    // SYCL has no earlier generation path to preserve, so it starts from its tuned preset.
+    const auto name = runtime::find_option(options.options, {"yue2.perf_mode"})
+        .value_or(backend == core::BackendType::Sycl ? "sycl_perf" : "off");
+    const auto preset = std::find_if(kPerfPresets.begin(), kPerfPresets.end(),
+        [&](const auto & entry) { return entry.name == name; });
+    if (preset == kPerfPresets.end()) {
+        throw std::runtime_error("Invalid yue2.perf_mode: " + name);
+    }
+    auto settings = preset->defaults;
+    if (const auto value = runtime::find_option(options.options, {"yue2.packed_projections"})) {
+        settings.packed_projections = runtime::parse_bool_option(*value, "yue2.packed_projections");
+    }
+    settings.kv_cache_alignment = runtime::parse_positive_i64_option(
+        options.options, {"yue2.kv_cache_alignment"}, settings.kv_cache_alignment);
+    if (const auto value = runtime::find_option(options.options, {"yue2.mem_saver"})) {
+        settings.mem_saver = runtime::parse_bool_option(*value, "yue2.mem_saver");
+    }
+    if (settings.vae_tile_frames > 0) {
+        settings.vae_tile_frames = std::min(model_vae_tile_frames, settings.vae_tile_frames);
+    }
+    settings.vae_tile_frames = runtime::parse_positive_i64_option(
+        options.options, {"yue2.vae_tile_frames"}, settings.vae_tile_frames);
+    settings.nar_window_frames = runtime::parse_i64_option(options.options, {"yue2.nar_window_frames"})
+        .value_or(settings.nar_window_frames);
+    settings.nar_overlap_frames = runtime::parse_i64_option(options.options, {"yue2.nar_overlap_frames"})
+        .value_or(settings.nar_overlap_frames);
+    if (settings.nar_window_frames < 0 || settings.nar_overlap_frames < 0 ||
+        (settings.nar_window_frames > 0 && settings.nar_overlap_frames >= settings.nar_window_frames)) {
+        throw std::runtime_error("yue2.nar_overlap_frames must be nonnegative and smaller than yue2.nar_window_frames");
+    }
+    if (const auto value = runtime::find_option(options.options, {"yue2.nar_prefix_cache"})) {
+        settings.nar_prefix_cache = runtime::parse_bool_option(*value, "yue2.nar_prefix_cache");
+    }
+    if (const auto value = runtime::find_option(options.options, {"yue2.compact_kv"})) {
+        settings.compact_kv = runtime::parse_bool_option(*value, "yue2.compact_kv");
+    }
+    debug::trace_log_scalar("yue2.perf_mode", name);
+    debug::trace_log_scalar("yue2.packed_projections", settings.packed_projections);
+    debug::trace_log_scalar("yue2.kv_cache_alignment", settings.kv_cache_alignment);
+    debug::trace_log_scalar("yue2.mem_saver", settings.mem_saver);
+    debug::trace_log_scalar("yue2.nar_window_frames", settings.nar_window_frames);
+    debug::trace_log_scalar("yue2.nar_overlap_frames", settings.nar_overlap_frames);
+    debug::trace_log_scalar("yue2.nar_prefix_cache", settings.nar_prefix_cache);
+    debug::trace_log_scalar("yue2.compact_kv", settings.compact_kv);
+    debug::trace_log_scalar("yue2.vae_tile_frames",
+        settings.vae_tile_frames > 0 ? settings.vae_tile_frames : model_vae_tile_frames);
+    return settings;
+}
+
 core::AttentionPreference attention_preference_from_options(const runtime::SessionOptions & options) {
     if (const auto value = runtime::find_option(options.options, {"yue2.attention"})) {
         return core::parse_attention_preference(*value, "yue2.attention");
@@ -65,7 +142,11 @@ std::filesystem::path resolve_component_gguf_path(
     if (relative.is_absolute()) {
         throw std::runtime_error(std::string(option_name) + " must be relative to the Yue2 model root");
     }
-    const auto path = assets.model_root / relative;
+    // Standalone packages extract sidecars to a temporary directory. Resolve
+    // external decoder packages beside the original GGUF instead.
+    const auto root = assets.vae_weights && option_name == "yue2.vae_gguf"
+        ? assets.vae_weights->source_path().parent_path() : assets.model_root;
+    const auto path = root / relative;
     if (!engine::io::is_existing_file(path)) {
         throw std::runtime_error(std::string(option_name) + " file does not exist: " + path.string());
     }
@@ -91,7 +172,10 @@ void validate_component_anchors(const Yue2Assets & assets) {
         {assets.config.model.attention_heads * assets.config.model.head_dim, assets.config.model.hidden_size});
     assets::require_tensor_shape(source, "vae2llm.weight", {assets.config.model.hidden_size, assets.config.model.latent_dim});
     assets::require_tensor_shape(source, "llm2vae.weight", {assets.config.model.latent_dim, assets.config.model.hidden_size});
-    if (assets.vae_weights->has_tensor("decoder.layers.0.weight")) {
+    if (assets.config.vae.use_u1) {
+        assets::require_tensor_shape(*assets.vae_weights, "upscaler.inp.weight", {384, 64, 3});
+        assets::require_tensor_shape(*assets.vae_weights, "decoder.layers.0.weight", {2048, 128, 13});
+    } else if (assets.vae_weights->has_tensor("decoder.layers.0.weight")) {
         assets::require_tensor_shape(*assets.vae_weights, "decoder.layers.0.weight", {2048, 64, 7});
     } else {
         assets::require_tensor_shape(*assets.vae_weights, "decoder.layers.0.weight_g", {2048, 1, 1});
@@ -104,14 +188,20 @@ std::shared_ptr<const Yue2Assets> select_component_assets(
     auto selected = std::make_shared<Yue2Assets>(*base);
     const std::string model_gguf =
         runtime::find_option(options, {"yue2.model_gguf"}).value_or("yue2-3b-q8_0.gguf");
-    selected->model_weights = assets::open_tensor_source(
-        resolve_component_gguf_path(*base, "yue2.model_gguf", model_gguf),
-        "model_weights");
+    if (!selected->model_weights || runtime::find_option(options, {"yue2.model_gguf"})) {
+        selected->model_weights = assets::open_tensor_source(
+            resolve_component_gguf_path(*base, "yue2.model_gguf", model_gguf), "model_weights");
+    }
     const std::string vae_gguf =
         runtime::find_option(options, {"yue2.vae_gguf"}).value_or("yue2-vae-f16.gguf");
-    selected->vae_weights = assets::open_tensor_source(
-        resolve_component_gguf_path(*base, "yue2.vae_gguf", vae_gguf),
-        "vae_weights");
+    if (!selected->vae_weights || runtime::find_option(options, {"yue2.vae_gguf"})) {
+        const auto vae_path = resolve_component_gguf_path(*base, "yue2.vae_gguf", vae_gguf);
+        selected->vae_weights = assets::open_tensor_source(vae_path, "vae_weights");
+        const auto vae_config = vae_path.parent_path() / "sidecars" / "yue2-vae-config.json";
+        if (engine::io::is_existing_file(vae_config)) {
+            selected->config.vae = load_yue2_vae_config(vae_config);
+        }
+    }
     validate_component_anchors(*selected);
     auto adapter_path = std::filesystem::u8path(runtime::find_option(options, {"yue2.ar_lora"}).value_or(""));
     auto nar_adapter_path = std::filesystem::u8path(runtime::find_option(options, {"yue2.nar_lora"}).value_or(""));
@@ -184,7 +274,10 @@ runtime::ModelCliInterface yue2_cli_interface() {
         {"stop_after", "abc|semantic|audio", "Last stage to run. abc writes the generated score only; semantic also writes the semantic token export; audio renders the full song. Default: audio.", false, "audio"},
         {"seed", "int", "Generation seed. Must be nonnegative and less than 2^63. Default: 1234.", false, "1234", "0"},
         {"guidance_scale", "float", "Semantic classifier-free guidance scale. Default follows the upstream route defaults. Omitted defaults to 1.01 with cot=off, otherwise 1.0.", false, std::nullopt, "0", "20"},
+        {"lyrics_guidance_scale", "float", "Separate lyrics guidance; omitted or equal to guidance_scale keeps single guidance.", false, std::nullopt, "0", "20"},
         {"num_inference_steps", "int", "NAR midpoint ODE steps. Default: 8.", false, "8", "1"},
+        {"semantic_codes", "string", "Complete JSON array of semantic codec indices to render."},
+        {"semantic_codes_file", "string", "Path to a complete JSON array of semantic codec indices."},
         {"semantic_prefix", "string", "JSON array of semantic codec indices to force as the start of the music stream."},
         {"semantic_prefix_file", "string", "Path to a JSON array of semantic codec indices to force as the start of the music stream."},
         {"nar_noise_file", "string", "Path to a raw float32 noise file for NAR generation, shaped [frames,64]."},
@@ -220,6 +313,15 @@ runtime::ModelCliInterface yue2_cli_interface() {
         {"yue2.vae_graph_arena_mb", "int", "VAE decode graph arena size in MiB.", false, "32", "1"},
         {"yue2.attention", "auto|flash|eager", "NAR acoustic-flow attention lowering; auto uses flash except on CUDA sm70 (no kernel) and Intel Vulkan (eager measured faster).", false, "auto"},
         {"yue2.attention_tile_rows", "int", "Query rows per tile in eager NAR attention; nonpositive values choose automatic tiling to keep each score matrix under 3 GiB.", false, "0", std::nullopt},
+        {"yue2.perf_mode", "off|cuda_perf|sycl_perf", "Performance preset; cuda_perf packs AR projections, aligns KV capacity to 256 tokens, retains stages and caps VAE tiles at 512 frames. sycl_perf does the same without the VAE cap and also windows NAR, caches the NAR prefix and keeps the AR KV compact. Explicit controls override the preset. Default: sycl_perf on SYCL, otherwise off."},
+        {"yue2.packed_projections", "bool", "Pack AR QKV and gate/up projections without changing weight dtype. Default false, true with cuda_perf. Explicit values override the preset."},
+        {"yue2.kv_cache_alignment", "int", "AR KV capacity alignment in tokens; values above 1 also use cached CUDA CFG attention windows of this size. Default 1, or 256 with cuda_perf; may use more memory and change numerics. Explicit values override the preset.", false, std::nullopt, "1"},
+        {"yue2.mem_saver", "bool", "Release AR/NAR runtimes and VAE graphs after generation. Default true, false with cuda_perf. Disabling retains stages and can substantially increase peak VRAM."},
+        {"yue2.vae_tile_frames", "int", "Latent core frames per VAE tile; defaults to model configuration, capped at 512 with cuda_perf. Explicit values override the cap. The halo is unchanged.", false, std::nullopt, "1"},
+        {"yue2.nar_window_frames", "int", "Longest NAR chunk in frames; attention cost grows with the square of the chunk length. Zero uses the largest chunk the context allows. Default 0, or 1024 with sycl_perf.", false, std::nullopt, "0"},
+        {"yue2.nar_overlap_frames", "int", "Frames consecutive NAR windows share and crossfade in latent space. Must be below yue2.nar_window_frames. Default 0, or 64 with sycl_perf.", false, std::nullopt, "0"},
+        {"yue2.nar_prefix_cache", "bool", "Compute the AR state of the prompt once and reuse it for every NAR chunk. Default false, true with sycl_perf."},
+        {"yue2.compact_kv", "bool", "Size the AR KV for the expected stage length (1024 ABC tokens, 1792 or 4096 semantic tokens) and refill as needed, instead of 5120 tokens. Default false, true with sycl_perf."},
         {"yue2.weight_type", "native|f32|f16|bf16|q8_0|q4_0|q4_k", "Shared weight storage type. Default: native.", false, "native"},
     };
     return out;
@@ -237,6 +339,8 @@ Yue2Session::Yue2Session(
     if (task_.task != runtime::VoiceTaskKind::AudioGeneration || task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("Yue2 supports only offline gen/music");
     }
+    const auto perf = perf_settings_from_options(
+        options, assets_->config.vae.decode_core_frames, execution_context().backend_type());
     pipeline_ = std::make_unique<Yue2PipelineRuntime>(
         execution_context(),
         assets_,
@@ -249,7 +353,15 @@ Yue2Session::Yue2Session(
         runtime::parse_size_mb_option(options.options, {"yue2.nar_graph_arena_mb"}, 32ull * 1024ull * 1024ull),
         runtime::parse_size_mb_option(options.options, {"yue2.vae_graph_arena_mb"}, 32ull * 1024ull * 1024ull),
         attention_preference_from_options(options),
-        runtime::parse_i64_option(options.options, {"yue2.attention_tile_rows"}).value_or(0));
+        runtime::parse_i64_option(options.options, {"yue2.attention_tile_rows"}).value_or(0),
+        perf.mem_saver,
+        perf.packed_projections,
+        perf.kv_cache_alignment,
+        perf.vae_tile_frames,
+        perf.nar_window_frames,
+        perf.nar_overlap_frames,
+        perf.nar_prefix_cache,
+        perf.compact_kv);
 }
 
 Yue2Session::~Yue2Session() = default;
@@ -338,6 +450,24 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_yue2_loader() {
     public:
         std::string family() const override {
             return kFamily;
+        }
+
+        runtime::PackageLoadTarget resolve_package_load(const assets::ModelPackage & package) const override {
+            runtime::PackageLoadTarget out{kFamily, package.root, {}, {}};
+            if (package.format == "gguf") {
+                for (const auto & file : package.files) {
+                    if (file.extension() != ".gguf") continue;
+                    const auto name = file.filename().string();
+                    if (name.rfind("yue2-rs-ftw-4.6b-", 0) == 0) {
+                        out.model_path = package.root / file;
+                    } else if (name.rfind("yue2-3b-", 0) == 0) {
+                        out.session_options.emplace("yue2.model_gguf", file.generic_string());
+                    } else if (name.rfind("yue2-vae-", 0) == 0) {
+                        out.session_options.emplace("yue2.vae_gguf", file.generic_string());
+                    }
+                }
+            }
+            return out;
         }
 
         bool can_load(const runtime::ModelLoadRequest & request) const override {

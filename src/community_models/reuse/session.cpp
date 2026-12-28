@@ -18,12 +18,6 @@ ReuseSession::ReuseSession(runtime::TaskSpec task, runtime::SessionOptions optio
     std::shared_ptr<const ReuseAssets> assets, std::shared_ptr<const model_spec::ModelContract> contract)
     : RuntimeSessionBase(options), task_(task), contract_(std::move(contract)) {
     runtime::validate_spec_backed_session_options(options, *contract_, "reuse", "RE-USE");
-    if (execution_context().backend_type() == core::BackendType::Hip) {
-        throw std::runtime_error("RE-USE is disabled on HIP: this backend has not been validated");
-    }
-    if (execution_context().backend_type() == core::BackendType::Metal) {
-        throw std::runtime_error("RE-USE is disabled on Metal due to GGML kernel support bugs");
-    }
     if (task.task != runtime::VoiceTaskKind::SpeechToSpeech || task.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("RE-USE supports only offline s2s");
     }
@@ -62,7 +56,7 @@ runtime::TaskResult ReuseSession::run(const runtime::TaskRequest & request) {
     const int64_t overlap = std::llrint(static_cast<double>(overlap_seconds) * input.sample_rate);
     if (seconds < 0 || overlap_seconds < 0 ||
         (seconds > 0 && (chunk_samples <= input.sample_rate / 50 || overlap >= chunk_samples))) {
-        throw std::runtime_error("RE-USE chunk duration must exceed 20 ms and overlap must be shorter than a chunk");
+        throw runtime::InvalidRequestError("RE-USE chunk duration must exceed 20 ms and overlap must be shorter than a chunk");
     }
     const auto planar = input.channels == 1 ? std::vector<float>{}
         : audio::deinterleave_to_planar_channels(input.samples, input.channels);

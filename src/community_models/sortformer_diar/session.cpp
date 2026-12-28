@@ -1,5 +1,8 @@
 #include "engine/community_models/sortformer_diar/session.h"
 
+#include "engine/framework/debug/profiler.h"
+#include "engine/framework/modules/asr_helpers.h"
+
 #include "engine/framework/core/backend.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
@@ -185,15 +188,14 @@ std::vector<float> SortformerV2Session::run_graph(
 
     core::write_tensor_f32(graph_->input, features.time_major);
     std::vector<int32_t> mask;
-    fill_sortformer_v2_keep_mask(mask, graph_->mask1.shape.dims[1], stage1_valid);
+    modules::fill_asr_keep_mask(mask, graph_->mask1.shape.dims[1], stage1_valid);
     core::write_tensor_i32(graph_->mask1, mask);
-    fill_sortformer_v2_keep_mask(mask, graph_->mask2.shape.dims[1], stage2_valid);
+    modules::fill_asr_keep_mask(mask, graph_->mask2.shape.dims[1], stage2_valid);
     core::write_tensor_i32(graph_->mask2, mask);
-    fill_sortformer_v2_keep_mask(mask, graph_->encoder_keep_mask.shape.dims[1], graph_valid);
+    modules::fill_asr_keep_mask(mask, graph_->encoder_keep_mask.shape.dims[1], graph_valid);
     core::write_tensor_i32(graph_->encoder_keep_mask, mask);
     std::vector<float> transformer_mask;
-    fill_sortformer_v2_transformer_attention_mask(
-        transformer_mask, graph_->encoder_frames, graph_valid);
+    modules::fill_asr_key_padding_bias(transformer_mask, graph_->encoder_frames, graph_valid, -10000.0f);
     core::write_tensor_f32(graph_->transformer_mask, transformer_mask);
 
     if (state_frames > 0) {
@@ -204,9 +206,7 @@ std::vector<float> SortformerV2Session::run_graph(
     }
 
     core::set_backend_threads(execution_context().backend(), graph_->compute_threads);
-    if (core::compute_backend_graph(execution_context().backend(), graph_->graph, graph_->plan) != GGML_STATUS_SUCCESS) {
-        throw std::runtime_error("Sortformer v2 graph compute failed");
-    }
+    graph_->encoder->compute();
 
     std::vector<float> probabilities;
     core::read_tensor_f32_into(graph_->output_probabilities.tensor, probabilities);
@@ -272,6 +272,7 @@ std::vector<runtime::SpeakerTurn> SortformerV2Session::decode_turns(
 }
 
 runtime::TaskResult SortformerV2Session::run(const runtime::TaskRequest & request) {
+    const auto wall_start = std::chrono::steady_clock::now();
     require_prepared("Sortformer v2 run()");
     if (task_.mode != runtime::RunMode::Offline) throw std::runtime_error("Sortformer v2 run() requires offline mode");
     if (!request.audio_input.has_value()) throw std::runtime_error("Sortformer v2 run() requires audio_input");
@@ -283,11 +284,15 @@ runtime::TaskResult SortformerV2Session::run(const runtime::TaskRequest & reques
     const auto features = compute_sortformer_v2_features(
         *request.audio_input, *assets_, execution_context().config().threads);
     const int64_t valid_frames = valid_encoder_frames(features, *assets_);
-    if (valid_frames <= 0) return {};
+    if (valid_frames <= 0) {
+        engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
+        return {};
+    }
     const auto probabilities = run_graph(features, 0, valid_frames, nullptr, nullptr);
     runtime::TaskResult result;
     result.speaker_turns = decode_turns(
         probabilities, valid_frames, decode_config(request.options), true);
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return result;
 }
 
@@ -302,6 +307,7 @@ runtime::StreamingPolicy SortformerV2Session::streaming_policy() const {
 }
 
 void SortformerV2Session::start_stream(const runtime::TaskRequest & request) {
+    stream_wall_start_ = std::chrono::steady_clock::now();
     require_prepared("Sortformer v2 start_stream()");
     if (task_.mode != runtime::RunMode::Streaming) throw std::runtime_error("Sortformer v2 start_stream() requires streaming mode");
     runtime::validate_spec_backed_request_options(request.options, *contract_, "Sortformer v2");
@@ -417,6 +423,7 @@ runtime::TaskResult SortformerV2Session::finalize() {
     auto result = finalize_stream_result();
     finalized_ = true;
     stream_started_ = false;
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(stream_wall_start_));
     return result;
 }
 

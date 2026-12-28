@@ -4,9 +4,10 @@
 // This is a cheap, deterministic stand-in for the numerical parity work done
 // while debugging the encoder/frontend correctness bugs fixed in 4a10c48 and
 // 3bf2d12: it runs the full model end to end against a fixed test clip and
-// asserts the transcribed text matches the known-correct NeMo reference
-// output exactly. It catches output-changing regressions cheaply, but it did
-// not catch every numerical bug found during development: greedy decoding
+// asserts the transcribed text matches the independent Transformers reference
+// output exactly (see README.md for its pinned generation configuration).
+// It catches output-changing regressions cheaply, but it did not catch every
+// numerical bug found during development: greedy decoding
 // produced the same text for one folded-bias error despite measurable
 // encoder drift.
 //
@@ -20,24 +21,30 @@
 // comparison, which needs a NeMo install and real model weights on top of
 // what this test needs.
 //
-// Requires the real model weights and the checked-in fixture audio
-// (tests/parakeet_tdt/assets/2086-149220-0033.wav, see that directory's
+// Requires the real model weights and the shared fixture audio
+// (assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0000.wav, see the shared directory's
 // README.md for provenance). --model accepts either the installed
 // safetensors directory or a standalone GGUF. If the default model directory
 // isn't present (e.g. a fresh checkout without models downloaded), this test
 // SKIPs rather than failing, via SKIP_RETURN_CODE configured in CMakeLists.txt.
 
+#include "engine/framework/audio/conversion.h"
 #include "engine/framework/audio/wav_reader.h"
 #include "engine/framework/core/backend.h"
+#include "engine/framework/debug/trace.h"
 #include "engine/framework/io/filesystem.h"
 #include "engine/framework/runtime/model.h"
 #include "engine/framework/runtime/registry.h"
 #include "engine/framework/runtime/session.h"
 
 #include <cstdio>
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #ifndef ENGINE_REPO_ROOT
 #define ENGINE_REPO_ROOT "."
@@ -50,8 +57,7 @@ constexpr int kExitFail = 1;
 constexpr int kExitSkip = 125;
 
 const char * kExpectedText =
-    "Well, I don't wish to see it any more, observed Phoebe, turning away "
-    "her eyes. It is certainly very like the old portrait.";
+    "Concord returned to its place amidst the tents,";
 
 std::filesystem::path repo_path(const std::string & relative) {
     return std::filesystem::path(ENGINE_REPO_ROOT) / relative;
@@ -66,13 +72,42 @@ std::string arg_value(int argc, char ** argv, const std::string & name, const st
     return fallback;
 }
 
+size_t word_errors(const std::string & reference, const std::string & actual) {
+    std::vector<std::string> expected;
+    std::vector<std::string> observed;
+    for (auto pair : {std::make_pair(&reference, &expected), std::make_pair(&actual, &observed)}) {
+        std::istringstream input(*pair.first);
+        for (std::string word; input >> word;) {
+            std::string normalized;
+            for (unsigned char c : word) {
+                if (!std::ispunct(c)) normalized.push_back(static_cast<char>(std::tolower(c)));
+            }
+            if (!normalized.empty()) pair.second->push_back(std::move(normalized));
+        }
+    }
+    std::vector<size_t> distance(observed.size() + 1);
+    for (size_t j = 0; j < distance.size(); ++j) distance[j] = j;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        size_t diagonal = distance[0];
+        distance[0] = i + 1;
+        for (size_t j = 0; j < observed.size(); ++j) {
+            const size_t previous = distance[j + 1];
+            distance[j + 1] = std::min({distance[j] + 1, previous + 1,
+                diagonal + (expected[i] == observed[j] ? size_t{0} : size_t{1})});
+            diagonal = previous;
+        }
+    }
+    return distance.back();
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
+    engine::debug::configure_logging({argc > 1 && std::string(argv[1]) == "--log", std::nullopt});
     const std::filesystem::path model_path = arg_value(
         argc, argv, "--model", repo_path("models/parakeet-tdt-0.6b-v3").string());
     const std::filesystem::path audio_path = arg_value(
-        argc, argv, "--audio", repo_path("tests/parakeet_tdt/assets/2086-149220-0033.wav").string());
+        argc, argv, "--audio", repo_path("assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0000.wav").string());
     const std::string weight_type = arg_value(argc, argv, "--weight-type", "");
 
     const bool model_available =
@@ -195,9 +230,121 @@ int main(int argc, char ** argv) {
             return kExitFail;
         }
 
+        for (const int sample_rate : {16000, 48000}) {
+            const auto mono = engine::audio::resample_mono_linear(
+                wav.samples, wav.sample_rate, sample_rate);
+            auto stereo_request = request;
+            stereo_request.audio_input = engine::runtime::AudioBuffer{
+                sample_rate,
+                2,
+                engine::audio::duplicate_mono_to_interleaved_channels(mono, 2),
+            };
+            long_form->prepare(engine::runtime::build_preparation_request(stereo_request));
+            const auto stereo_result = long_form->run(stereo_request);
+            if (!stereo_result.text_output.has_value() ||
+                stereo_result.text_output->text != long_form_text ||
+                stereo_result.word_timestamps.size() != long_form_result.word_timestamps.size()) {
+                throw std::runtime_error("resampled stereo long-form transcription mismatch");
+            }
+            for (size_t i = 0; i < stereo_result.word_timestamps.size(); ++i) {
+                const auto & expected = long_form_result.word_timestamps[i];
+                const auto & actual = stereo_result.word_timestamps[i];
+                if (actual.word != expected.word ||
+                    actual.span.start_sample != expected.span.start_sample * sample_rate / wav.sample_rate ||
+                    actual.span.end_sample != expected.span.end_sample * sample_rate / wav.sample_rate) {
+                    throw std::runtime_error("resampled stereo long-form timestamp mismatch");
+                }
+            }
+        }
+
+        long_form_base.reset();
+        session_options.options["parakeet_tdt.right_context_sec"] = "2";
+        session_options.options["parakeet_tdt.long_form_strategy"] = "stateless";
+        auto silence_base = model->create_task_session(task, session_options);
+        auto * silence = dynamic_cast<engine::runtime::IOfflineVoiceTaskSession *>(silence_base.get());
+        auto repeated = request;
+        repeated.audio_input->samples.clear();
+        std::string repeated_reference;
+        for (int i = 0; i < 6; ++i) {
+            if (i > 0) {
+                repeated.audio_input->samples.insert(
+                    repeated.audio_input->samples.end(), 20 * wav.sample_rate, 0.f);
+                repeated_reference += ' ';
+            }
+            repeated.audio_input->samples.insert(
+                repeated.audio_input->samples.end(), wav.samples.begin(), wav.samples.end());
+            repeated_reference += kExpectedText;
+        }
+        // NeMo's offline chunking reference adds this trailing conjunction.
+        repeated_reference += " and";
+        silence->prepare(engine::runtime::build_preparation_request(repeated));
+        const auto recovered = silence->run(repeated);
+        // Compare the entire independent NeMo transcript (README.md), allowing
+        // at most two additional word errors for the quantized implementation.
+        if (!recovered.text_output || word_errors(repeated_reference, recovered.text_output->text) > 2) {
+            throw std::runtime_error("long-form speech after silence differs from the complete reference: " +
+                (recovered.text_output ? recovered.text_output->text : "<missing>"));
+        }
+        auto limited = request;
+        limited.audio_input->samples.insert(limited.audio_input->samples.begin(), 20 * wav.sample_rate, 0.f);
+        limited.options["max_tokens"] = "1";
+        silence->prepare(engine::runtime::build_preparation_request(limited));
+        const auto capped = silence->run(limited);
+        if (!capped.text_output || capped.text_output->text.empty() ||
+            std::string("Concord").find(capped.text_output->text) != 0 || capped.word_timestamps.size() != 1 ||
+            capped.word_timestamps.front().span.start_sample < 20 * wav.sample_rate) {
+            throw std::runtime_error("long-form output token budget was consumed by context warm-up");
+        }
+        silence_base.reset();
+        session_options.options.erase("parakeet_tdt.long_form_strategy");
+        session_options.options["parakeet_tdt.offline_mode"] = "full_context";
+        auto fixed_base = model->create_task_session(task, session_options);
+        auto * fixed = dynamic_cast<engine::runtime::IOfflineVoiceTaskSession *>(fixed_base.get());
+        if (fixed == nullptr) {
+            throw std::runtime_error("Parakeet TDT did not produce a fixed-window session");
+        }
+        request.audio_input = engine::runtime::AudioBuffer{
+            48000,
+            2,
+            engine::audio::duplicate_mono_to_interleaved_channels(
+                engine::audio::resample_mono_linear(wav.samples, wav.sample_rate, 48000), 2),
+        };
+        request.options["audio_chunk_mode"] = "fixed";
+        fixed->prepare(engine::runtime::build_preparation_request(request));
+        const auto fixed_result = fixed->run(request);
+        if (!fixed_result.text_output.has_value() || fixed_result.text_output->text != kExpectedText) {
+            throw std::runtime_error("stereo fixed-window transcription mismatch in full-context mode");
+        }
+
+        fixed_base.reset();
+        session_options.options["parakeet_tdt.offline_mode"] = "auto";
+        session_options.options["parakeet_tdt.audio_chunk_threshold_sec"] = "5";
+        auto automatic_base = model->create_task_session(task, session_options);
+        auto * automatic = dynamic_cast<engine::runtime::IOfflineVoiceTaskSession *>(automatic_base.get());
+        request.options.clear();
+        int graph_builds = 0;
+        engine::debug::set_log_callback([](engine::debug::LogLevel, const char * text, void * data) {
+            if (std::string_view(text).find("parakeet_tdt.encoder.graph_input_frames ") != std::string_view::npos) {
+                ++*static_cast<int *>(data);
+            }
+        }, &graph_builds);
+        engine::runtime::TaskResult automatic_result;
+        try {
+            automatic->prepare(engine::runtime::build_preparation_request(request));
+            automatic_result = automatic->run(request);
+        } catch (...) {
+            engine::debug::set_log_callback(nullptr, nullptr);
+            throw;
+        }
+        engine::debug::set_log_callback(nullptr, nullptr);
+        if (graph_builds != 1 || !automatic_result.text_output.has_value() ||
+            automatic_result.text_output->text != kExpectedText) {
+            throw std::runtime_error("auto prepare/run must share one full-context graph for short 48 kHz stereo input");
+        }
+
         std::printf(
             "PASS: full-context and long-form transcription plus word timestamps "
-            "match expected reference output\n");
+            "match expected reference output; stereo input and fixed windows also pass\n");
         return kExitPass;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "FAIL: exception: %s\n", e.what());

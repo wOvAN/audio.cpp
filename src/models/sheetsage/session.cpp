@@ -204,6 +204,7 @@ SheetSage2DecoderRuntimeOptions decoder_options_from_session_options(const runti
         runtime::parse_size_mb_option(options.options, {"sheetsage2.weight_context_mb"}, out.weight_context_bytes);
     out.graph_arena_bytes =
         runtime::parse_size_mb_option(options.options, {"sheetsage2.decoder_graph_arena_mb"}, out.graph_arena_bytes);
+    out.attention_tile_rows = runtime::parse_i64_option(options.options, {"sheetsage2.attention_tile_rows"}).value_or(0);
     return out;
 }
 
@@ -966,7 +967,7 @@ runtime::TaskResult SheetSage2Session::run(const runtime::TaskRequest & request)
         {"max_tokens", "sheetsage2.max_tokens"},
         assets_->config.max_position_embeddings);
     if (max_tokens > assets_->config.max_position_embeddings) {
-        throw std::runtime_error("SheetSage2 max_tokens exceeds the decoder context");
+        throw runtime::InvalidRequestError("SheetSage2 max_tokens exceeds the decoder context");
     }
     const SheetSage2Tokenizer tokenizer(assets_->config.input_audio_length_samples / assets_->config.sampling_rate);
     if (tokenizer.vocab_size != assets_->config.vocab_size) {

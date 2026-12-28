@@ -1,11 +1,22 @@
 #pragma once
 
 #include "engine/framework/core/module.h"
+#include "engine/framework/modules/conv1d_direct.h"
 
 #include <cstdint>
 #include <optional>
 
 namespace engine::modules {
+
+enum class Conv1dLayout { ChannelsFirst, ChannelsLast };
+enum class Conv1dImpl { Default, PerTap, Direct };
+
+struct Conv1dDirectConfig {
+    conv1d_direct::Isa isa = conv1d_direct::Isa::Off;
+    // Extra zero frames gathered in addition to symmetric padding.
+    int64_t pad_left = 0;
+    int64_t pad_right = 0;
+};
 
 struct Conv1dConfig {
     int64_t in_channels = 0;
@@ -17,6 +28,8 @@ struct Conv1dConfig {
     bool use_bias = true;
     // Preserve BF16 convolution and bias rounding, with F32 graph outputs.
     bool bf16_compute = false;
+    Conv1dImpl impl = Conv1dImpl::Default;
+    Conv1dDirectConfig direct_config{};
 };
 
 struct Conv1dWeights {
@@ -36,25 +49,22 @@ public:
         const core::TensorValue & input,
         const Conv1dWeights & weights) const;
 
+    // ChannelsLast uses [batch, frames, channels] for activations only.
+    core::TensorValue build(core::ModuleBuildContext & ctx, const core::TensorValue & input,
+        const Conv1dWeights & weights, Conv1dLayout layout) const;
+
     static const core::ModuleSchema & static_schema() noexcept;
 
 private:
+    core::TensorValue build_direct(core::ModuleBuildContext & ctx, ggml_tensor * x,
+        const Conv1dWeights & weights) const;
+
     Conv1dConfig config_;
 };
 
-// Raw Metal fast paths on channel-fast activations (ne = [channels, frames], contiguous
-// F32) for the audio codec decoder's chained regions. Unlike the module build() methods
-// these take and return raw ggml tensors without the canonical [frames, channels]
-// orientation, so consecutive convolutions chain without paying two transposes per conv.
-// The caller owns layout conversion at region edges and causal padding.
-//
-// conv1d_pertap_channel_fast: requires padding=0, stride=1; per-tap GEMM decomposition;
-// returns [out_channels, output_frames] with bias broadcast-added when use_bias.
-ggml_tensor * conv1d_pertap_channel_fast(
-    core::ModuleBuildContext & ctx,
-    const Conv1dWeights & weights,
-    ggml_tensor * input_cf,
-    const Conv1dConfig & config);
+enum class Conv2dLayout { ChannelsFirst, ChannelsLast };
+
+enum class Conv2dImpl { Default, ChannelFast, Direct };
 
 struct Conv2dConfig {
     int64_t in_channels = 0;
@@ -71,6 +81,14 @@ struct Conv2dConfig {
     bool cuda_fast_lowering = false;
     bool cuda_large_shape_lowering = false;
     bool cuda_tile_f16_accum_output_lowering = false;
+    bool cuda_cudnn = false;
+    bool cuda_f16_output = false;
+    // Metal: FP32 per-tap GEMMs avoid materializing large im2col buffers.
+    bool metal_per_tap = false;
+    // Opt-in implicit GEMM for Vulkan, CUDA/HIP with F16 weights, or Metal with IC divisible by 32.
+    bool implicit_gemm = false;
+    // Channel-fast lowering for ChannelsLast activations, where supported.
+    Conv2dImpl impl = Conv2dImpl::Default;
 };
 
 struct Conv2dWeights {
@@ -81,14 +99,21 @@ struct Conv2dWeights {
 class Conv2dModule {
 public:
     explicit Conv2dModule(Conv2dConfig config);
+    Conv2dModule(Conv2dConfig config, bool cuda_cudnn, bool cuda_f16_output = false);
+    Conv2dModule(Conv2dConfig config, bool cuda_cudnn, bool cuda_f16_output, bool metal_per_tap);
 
     const Conv2dConfig & config() const noexcept;
+    bool uses_implicit_gemm(core::BackendType backend, ggml_type input, ggml_type weight) const noexcept;
     const core::ModuleSchema & schema() const noexcept;
 
     core::TensorValue build(
         core::ModuleBuildContext & ctx,
         const core::TensorValue & input,
         const Conv2dWeights & weights) const;
+
+    // Explicit activation layout; weight layout is unchanged. ChannelsLast uses BHWC.
+    core::TensorValue build(core::ModuleBuildContext & ctx, const core::TensorValue & input,
+        const Conv2dWeights & weights, Conv2dLayout layout) const;
 
     static const core::ModuleSchema & static_schema() noexcept;
 
@@ -115,6 +140,24 @@ struct Conv3dConfig {
     bool cuda_fast_lowering = false;
     bool cuda_large_shape_lowering = false;
     bool cuda_tile_f16_accum_output_lowering = false;
+    // Explicit cuDNN lowering: CUDA, F16 weights, F16/F32 input, F32 output by default.
+    // Requires GGML_CUDA_CUDNN_CONV3D in the selected backend. No execution fallback.
+    bool cuda_cudnn = false;
+    // Round after optional F32 channel bias, keeping F32 storage. Requires cuda_cudnn.
+    bool cuda_bf16_round = false;
+    // The convolution result is F16; add optional channel bias in F32, then store F16.
+    // Requires cuda_cudnn; excludes cuda_bf16_round.
+    bool cuda_f16_output = false;
+    // Kernel storage is already O,D,H,W,I; logical weight shape stays unchanged.
+    // The caller owns packing and weight lifetime. Requires cuda_cudnn.
+    bool cuda_prepacked_weights = false;
+    // Replicate depth borders while packing for cuDNN. Right = 2*padding_depth-left.
+    // -1 keeps ordinary zero padding. Requires cuda_cudnn.
+    int cuda_replicate_depth_left = -1;
+    // CUDA F16 weights, F32 activations, stride-one 3x3x3 or 7x7x7 with same padding.
+    bool implicit_gemm = false;
+    // Metal equivalent; separate opt-in so existing renderer selections stay unchanged.
+    bool metal_implicit_gemm = false;
 };
 
 struct Conv3dWeights {
@@ -261,6 +304,8 @@ struct DepthwiseConv2dConfig {
     int dilation_height = 1;
     int dilation_width = 1;
     bool use_bias = true;
+    // Channel-fast lowering for ChannelsLast activations, where supported.
+    Conv2dImpl impl = Conv2dImpl::Default;
 };
 
 class DepthwiseConv2dModule {
@@ -274,6 +319,10 @@ public:
         core::ModuleBuildContext & ctx,
         const core::TensorValue & input,
         const Conv2dWeights & weights) const;
+
+    // Explicit activation layout; weight layout is unchanged. ChannelsLast uses BHWC.
+    core::TensorValue build(core::ModuleBuildContext & ctx, const core::TensorValue & input,
+        const Conv2dWeights & weights, Conv2dLayout layout) const;
 
     static const core::ModuleSchema & static_schema() noexcept;
 
@@ -294,21 +343,12 @@ struct ConvTranspose1dConfig {
 struct ConvTranspose1dWeights {
     core::TensorValue weight;
     std::optional<core::TensorValue> bias;
+    std::optional<core::TensorValue> col2im_matrix = std::nullopt;
 };
 
 bool is_conv_transpose1d_col2im_fast_path_eligible(
     const core::ModuleBuildContext & ctx,
     const ConvTranspose1dConfig & config) noexcept;
-
-// conv_transpose1d_col2im_channel_fast: same col2im math as ConvTranspose1dModule's fast
-// path but consumes channel-fast input directly (skipping its internal transpose) and
-// returns the raw time-fast [frames_out, out_channels] tensor with bias included; the
-// caller owns causal trimming and layout conversion.
-ggml_tensor * conv_transpose1d_col2im_channel_fast(
-    core::ModuleBuildContext & ctx,
-    const ConvTranspose1dWeights & weights,
-    ggml_tensor * input_cf,
-    const ConvTranspose1dConfig & config);
 
 class ConvTranspose1dModule {
 public:
@@ -321,6 +361,10 @@ public:
         core::ModuleBuildContext & ctx,
         const core::TensorValue & input,
         const ConvTranspose1dWeights & weights) const;
+
+    // ChannelsLast uses [batch, frames, channels] for activations only.
+    core::TensorValue build(core::ModuleBuildContext & ctx, const core::TensorValue & input,
+        const ConvTranspose1dWeights & weights, Conv1dLayout layout) const;
 
     static const core::ModuleSchema & static_schema() noexcept;
 

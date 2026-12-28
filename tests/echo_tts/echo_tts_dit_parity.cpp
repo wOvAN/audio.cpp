@@ -4,9 +4,9 @@
 // from the upstream PyTorch implementation, so it is driven by hand, the same
 // way dots_tts_vocoder_parity is.
 //
-//   python3 tools/community_models/echo_tts/echo_tts_reference.py --speaker ref.wav
+//   python3 tests/echo_tts/echo_tts_reference.py --speaker ref.wav
 //       --force-dtype float32 --full-blocks -o echo_ref.npz
-//   python3 tools/community_models/echo_tts/echo_tts_pack_reference.py echo_ref.npz
+//   python3 tests/echo_tts/echo_tts_pack_reference.py echo_ref.npz
 //       -o echo_ref.bin
 //   ./echo_tts_dit_parity --model /path/to/Echo-TTS-GGUF --reference echo_ref.bin
 //
@@ -318,7 +318,7 @@ int main(int argc, char ** argv) try {
     std::cout << "text_length=" << conditioning.text_length
               << " speaker_frames=" << conditioning.speaker_frames << "\n";
 
-    dit.prepare_conditioning(conditioning);
+    dit.prepare_conditioning(conditioning, 3); // 3 kv-lanes = independent-cfg
 
     bool ok = true;
 

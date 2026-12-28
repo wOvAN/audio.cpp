@@ -19,7 +19,7 @@ joiner, greedy decoder, and modified beam decoder run without ONNX Runtime.
 | Output | Transcript and word timestamps |
 | Decoding | Greedy search; modified beam search; blank penalty; inline hotwords |
 | Endpointing | Optional three-rule automatic segmentation |
-| Package variants | 64-L and 128-L streaming packages |
+| Package variants | 64-L and 128-L streaming packages; XL English offline |
 | Native layouts | Converted safetensors and standalone GGUF |
 
 Each Kroko package recognizes one language. Select a package whose language
@@ -36,7 +36,9 @@ to flush final punctuation and tokens.
 
 Word starts come from the RNN-T encoder frame where the first token of the word
 is emitted. One encoder frame is 40 ms (`160` filterbank-hop samples times
-subsampling factor `4`). `--words-out` writes audio.cpp sample spans.
+subsampling factor `4`). `--words-out` writes audio.cpp sample spans. Word and
+endpoint segment spans count samples of the input audio at its own rate, as
+with other ASR families, although decoding runs at 16 kHz.
 
 ## Source packages and conversion
 
@@ -67,7 +69,7 @@ Use `--variant <directory-name>` to override the inferred target directory.
 The converter can also be called directly:
 
 ```powershell
-python .\tools\community_models\convert_kroko_onnx.py `
+python .\tools\gguf\kroko_asr\kroko_asr_onnx_extract.py `
   .\models\Kroko-ASR\Kroko-SV-Community-64-L-Streaming-001.data `
   .\models\Kroko-ASR\Kroko-SV-Community-64-L-Native `
   --overwrite
@@ -92,6 +94,33 @@ The converter supports both public chunk layouts (`141/128` feature frames for
 folded Zipformer/downsampling constants and both exported forms of chunk-edge
 scales, ignores k2 disambiguation symbols beyond the joiner vocabulary, and
 writes semantic audio.cpp tensor names.
+
+## XL English offline package
+
+The public [Kroko-ASR-XL-EN-Offline](https://huggingface.co/Banafo/Kroko-ASR-XL-EN-Offline)
+checkpoint uses the same `kroko_asr` family. Its non-causal encoder processes
+an entire utterance with full attention and symmetric convolutions. This
+package supports offline transcription only; the older streaming packages
+retain their stateful streaming path.
+
+Convert the directory containing `encoder.onnx`, `decoder.onnx`, `joiner.onnx`
+and `tokens.txt` to a standalone GGUF:
+
+```bash
+python tools/gguf/kroko_asr/kroko_asr_offline_convert.py \
+  /path/to/Kroko-ASR-XL-EN-Offline \
+  /path/to/kroko-asr-xl-en-offline-f16.gguf --type f16
+
+build/debug/bin/audiocpp_cli --task asr --family kroko_asr \
+  --model /path/to/kroko-asr-xl-en-offline-f16.gguf \
+  --backend cuda --threads 8 --audio speech.wav --language en --log
+```
+
+The converter also supports `--type f32` and `--type q8_0`. It embeds the
+configuration, token table and supplied license using the existing package
+contract. Follow the source checkpoint's license, including its attribution
+requirements, when distributing or deploying the model. The source license
+requires the attribution “Speech recognition by Kroko.”
 
 ## CLI
 

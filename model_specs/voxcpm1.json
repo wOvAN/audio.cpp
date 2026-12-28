@@ -111,11 +111,54 @@
       {
         "name": "language",
         "type": "string",
-        "description": "Language hint for Chinese-script normalization; Cantonese/yue preserves Traditional characters. Inherits structured transcript or voice language when provided.",
+        "description": "Language hint for Chinese-script normalization. Mandarin converts Traditional to Simplified; Cantonese/yue and explicit non-Chinese languages preserve text. Auto preserves text containing kana; kanji-only Japanese requires ja. Inherits structured transcript or voice language when provided.",
         "required": false
       }
     ],
     "session": [
+      {
+        "name": "vae_tile_frames",
+        "type": "int",
+        "description": "Maximum new latent frames per decoder tile. Context is added automatically. Zero disables tiling.",
+        "required": false,
+        "default": 0,
+        "min": 0
+      },
+      {
+        "name": "vae_tile_overlap_frames",
+        "type": "int",
+        "description": "Decoder context in latent frames per required side. Omit for the convolution minimum. Requires positive vae_tile_frames.",
+        "required": false,
+        "min": 0
+      },
+      {
+        "name": "vae_encode_tile_frames",
+        "type": "int",
+        "description": "Latent frames per prompt or reference tile. Tiling can reduce encoder memory but may change speech and duration even with the same seed. Keep 0 for untiled results.",
+        "required": false,
+        "default": 0,
+        "min": 0
+      },
+      {
+        "name": "vae_encode_tile_overlap_frames",
+        "type": "int",
+        "description": "Left context in latent frames. Omit for the convolution minimum. Requires positive vae_encode_tile_frames.",
+        "required": false,
+        "min": 0
+      },
+      {
+        "name": "lora",
+        "type": "path",
+        "description": "Native LoRA directory or checkpoint file with adjacent lora_config.json; merged into generator weights at session creation.",
+        "required": false
+      },
+      {
+        "name": "lora_scale",
+        "type": "float",
+        "description": "Multiplier for the adapter's configured alpha/r scaling; default 1.",
+        "required": false,
+        "default": 1.0
+      },
       {
         "name": "mem_saver",
         "type": "bool",
@@ -150,55 +193,64 @@
         "name": "weight_context_mb",
         "type": "int",
         "description": "Model weight graph context size in MB.",
-        "required": false
+        "required": false,
+        "default": 8
       },
       {
         "name": "text_embedding_graph_arena_mb",
         "type": "int",
         "description": "Text embedding host graph-metadata arena size in MiB, not device workspace.",
-        "required": false
+        "required": false,
+        "default": 32
       },
       {
         "name": "lm_step_graph_arena_mb",
         "type": "int",
         "description": "LM step host graph-metadata arena size in MiB, not device workspace.",
-        "required": false
+        "required": false,
+        "default": 32
       },
       {
         "name": "projection_graph_arena_mb",
         "type": "int",
         "description": "Projection host graph-metadata arena size in MiB, not device workspace.",
-        "required": false
+        "required": false,
+        "default": 32
       },
       {
         "name": "local_encoder_graph_arena_mb",
         "type": "int",
         "description": "Local encoder host graph-metadata arena size in MiB, not device workspace.",
-        "required": false
+        "required": false,
+        "default": 32
       },
       {
         "name": "dit_graph_arena_mb",
         "type": "int",
         "description": "DiT estimator host graph-metadata arena size in MiB, not device workspace.",
-        "required": false
+        "required": false,
+        "default": 32
       },
       {
         "name": "audiovae_weight_context_mb",
         "type": "int",
         "description": "AudioVAE weight graph context size in MB.",
-        "required": false
+        "required": false,
+        "default": 8
       },
       {
         "name": "audiovae_graph_arena_mb",
         "type": "int",
         "description": "AudioVAE decoder host graph-metadata arena size in MiB, not device workspace.",
-        "required": false
+        "required": false,
+        "default": 32
       },
       {
         "name": "audiovae_encoder_graph_arena_mb",
         "type": "int",
         "description": "AudioVAE encoder host graph-metadata arena size in MiB, not device workspace.",
-        "required": false
+        "required": false,
+        "default": 32
       },
       {
         "name": "audiovae_latent_capacity",

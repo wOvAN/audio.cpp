@@ -40,6 +40,13 @@ std::vector<float> resample_mono_soxr_or_linear(
     int target_sample_rate_hz,
     const SoxrResampleOptions & options);
 
+// Prefer SOXR; log its unavailability and use the cached sinc-Hann resampler.
+std::vector<float> resample_mono_soxr_or_sinc(
+    const std::vector<float> & mono_samples,
+    int source_sample_rate_hz,
+    int target_sample_rate_hz,
+    const SoxrResampleOptions & options);
+
 std::vector<float> resample_mono_linear(
     const std::vector<float> & mono_samples,
     int source_sample_rate_hz,
@@ -54,6 +61,7 @@ enum class TorchaudioSincHannKernelMode {
 enum class TorchaudioSincHannAccumulation {
     Float32,
     Float64,
+    Float32Fma,
 };
 
 struct TorchaudioSincHannResampleOptions {
@@ -70,5 +78,18 @@ std::vector<float> resample_mono_torchaudio_sinc_hann(
     int source_sample_rate_hz,
     int target_sample_rate_hz,
     const TorchaudioSincHannResampleOptions & options = {});
+
+// Bounds the memory resample_mono_torchaudio_sinc_hann keeps in cached kernels; 0 disables the cache.
+// A kernel larger than the budget is not cached, so it is rebuilt on every call.
+void set_resample_kernel_cache_budget_bytes(size_t bytes);
+
+struct ResampleKernelCacheStats {
+    size_t entries = 0;
+    size_t bytes = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+};
+
+ResampleKernelCacheStats resample_kernel_cache_stats();
 
 }  // namespace engine::audio

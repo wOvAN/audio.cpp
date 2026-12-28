@@ -2,6 +2,7 @@
 
 #include "model_slots.h"
 #include "config.h"
+#include "cors.h"
 #include "frontend.h"
 #include "http.h"
 #include "server_protocol.h"
@@ -86,10 +87,8 @@ private:
         bool accepts_language = true;
         bool accepts_speed = true;
         bool accepts_speaking_rate = true;
-        // The spec's request options as a JSON array, served by
-        // `GET /v1/models?include_params=true`. Resolved at registration for the
-        // same cost reason as the flags above; "[]" when the spec declares none.
-        std::string request_params_json = "[]";
+        // Cache discovery metadata at registration so GET /v1/models never reopens the spec.
+        ModelDiscoveryJson discovery;
         // Leases isolated sessions to requests; management requires all slots idle.
         ModelSlots busy;
         std::mutex initialization_mutex;
@@ -143,6 +142,7 @@ private:
     HttpResponse handle_path_status(const std::string & body_text) const;
     HttpResponse handle_ui_upload(const HttpRequest & request);
 #if defined(AUDIOCPP_HAS_NATIVE_MODEL_MANAGER)
+    HttpResponse handle_package_model_load(const std::string & body_text);
     HttpResponse handle_model_install(const std::string & body_text);
     HttpResponse handle_model_install_stop(const std::string & body_text);
     HttpResponse handle_model_clean_partial(const std::string & body_text);
@@ -183,7 +183,8 @@ private:
         const engine::runtime::TaskRequest & request,
         const std::function<void(const engine::runtime::StreamEvent &)> & event_sink = {},
         std::optional<int> busy_timeout_ms = std::nullopt,
-        RequestLease request_lease = {});
+        RequestLease request_lease = {},
+        bool include_artifacts = false);
     // Shared body of the two entry points above/below; `audio` selects the source.
     TimedTaskResult run_streaming_model_impl(
         LoadedModel & model,
@@ -191,7 +192,8 @@ private:
         const minitts::app::AudioChunkStream * audio,
         const std::function<void(const engine::runtime::StreamEvent &)> & event_sink,
         std::optional<int> busy_timeout_ms,
-        RequestLease request_lease = {});
+        RequestLease request_lease = {},
+        bool include_artifacts = false);
     // Same as run_streaming_model, but pulls audio from `audio` instead of
     // `request.audio_input`, so the samples are never fully materialized.
     TimedTaskResult run_streaming_model_from(
@@ -227,7 +229,8 @@ private:
         LoadedModel & model,
         const engine::runtime::TaskRequest & request,
         std::optional<int> busy_timeout_ms = std::nullopt,
-        RequestLease request_lease = {});
+        RequestLease request_lease = {},
+        bool detail = false);
     HttpResponse handle_alignment(const HttpRequest & request);
     HttpResponse handle_alignment_multipart(const std::string & body_text, const std::string & boundary);
     HttpResponse run_alignment(
@@ -235,7 +238,7 @@ private:
         const engine::runtime::TaskRequest & request,
         std::optional<int> busy_timeout_ms = std::nullopt,
         RequestLease request_lease = {});
-    HttpResponse handle_transcription_live(const HttpRequest & request);
+    HttpResponse handle_transcription_live(const HttpRequest & request, bool detail = false);
     HttpResponse handle_generic_run(const std::string & body_text);
     HttpResponse handle_generic_batch(const std::string & body_text);
     HttpResponse handle_generic_stream(const std::string & body_text);
@@ -246,10 +249,13 @@ private:
     // that long without a model load/run, unloads every resident (non-busy) model.
     void idle_unload_loop();
     void unload_idle_models();
-    std::string models_json(bool include_session_options = false, bool include_params = false) const;
+    std::string models_json(bool include_session_options = false, bool include_params = false,
+                            bool include_session_params = false, bool include_spec = false) const;
     std::string get_allowed_origin(const HttpRequest & request) const;
+    bool cors_enabled() const noexcept;
 
     ServerConfig config_;
+    CorsOriginPolicy cors_policy_;
     std::filesystem::path request_base_;
     std::vector<std::unique_ptr<LoadedModel>> models_;
     std::unordered_map<std::string, size_t> model_index_;

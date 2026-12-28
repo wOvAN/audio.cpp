@@ -2,6 +2,7 @@
 
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
+#include "engine/framework/io/filesystem.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/text/chunking.h"
 #include "engine/models/chatterbox/components.h"
@@ -20,6 +21,7 @@ namespace engine::models::chatterbox {
 namespace {
 
 constexpr int64_t kDefaultTextChunkSize = 128;
+constexpr const char * kJapaneseDictionaryFile = "chatterbox-ja.dict";
 
 void release_tensor_storage(const ChatterboxAssets & assets) {
     if (assets.voice_encoder_weights != nullptr) {
@@ -150,6 +152,25 @@ ChatterboxPromptPrepConfig make_prompt_prep_config(const runtime::SessionOptions
     return config;
 }
 
+// The Japanese dictionary is optional: a package may carry it, or the operator may
+// install it next to the model file (the GGUF packages published so far do not
+// embed it).
+ChatterboxMultilingualTextResources multilingual_text_resources(const ChatterboxAssets & assets) {
+    ChatterboxMultilingualTextResources resources;
+    if (const auto * cangjie = assets.resources.find_file("cangjie_mapping")) {
+        resources.cangjie_mapping = *cangjie;
+    }
+    if (const auto * dictionary = assets.resources.find_file("japanese_dictionary")) {
+        resources.japanese_dictionary = *dictionary;
+    } else {
+        const auto beside_model = assets.resources.model_directory() / kJapaneseDictionaryFile;
+        if (engine::io::is_existing_file(beside_model)) {
+            resources.japanese_dictionary = beside_model;
+        }
+    }
+    return resources;
+}
+
 std::unique_ptr<ChatterboxTTSComponent> make_chatterbox_component_for_language(
     const ChatterboxAssets & assets,
     const runtime::SessionOptions & options,
@@ -170,23 +191,22 @@ std::unique_ptr<ChatterboxTTSComponent> make_chatterbox_component_for_language(
         execution_context,
         t3_weight_storage_type,
         false);
-    auto tokenizer = load_chatterbox_english_tokenizer(
-        use_multilingual
-            ? assets.resources.require_file("multilingual_tokenizer")
-            : assets.resources.require_file("english_tokenizer"));
+    auto tokenizer = use_multilingual
+        ? load_chatterbox_multilingual_tokenizer(
+              assets.resources.require_file("multilingual_tokenizer"),
+              multilingual_text_resources(assets))
+        : load_chatterbox_english_tokenizer(assets.resources.require_file("english_tokenizer"));
     auto voice_encoder = VoiceEncoderComponent::load_from_source(*assets.voice_encoder_weights, options.backend);
-    auto s3_tokenizer = S3TokenizerComponent::load_from_source(
-        *assets.s3gen_weights,
-        execution_context,
-        component_weight_storage_type);
+    modules::S3TokenizerConfig tokenizer_config;
+    tokenizer_config.weight_storage_type = component_weight_storage_type;
+    modules::S3TokenizerRuntime s3_tokenizer(execution_context, *assets.s3gen_weights, tokenizer_config);
     engine::codecs::s3gen::S3GenConfig s3gen_config;
     auto s3gen = std::make_unique<engine::codecs::s3gen::S3GenRuntime>(
         assets.s3gen_weights, execution_context, s3gen_config,
         engine::codecs::s3gen::S3GenRuntimeOptions{component_weight_storage_type});
-    auto campplus_encoder = CAMPPlusEncoderComponent::load_from_source(
-        assets.s3gen_weights,
-        execution_context,
-        component_weight_storage_type);
+    auto campplus_encoder = std::make_unique<modules::CampplusEncoderRuntime>(
+        *assets.s3gen_weights, execution_context, modules::CampplusEncoderConfig{},
+        modules::CampplusEncoderOptions{component_weight_storage_type});
     release_tensor_storage(assets);
     return std::make_unique<ChatterboxTTSComponent>(
         std::move(t3_weights),
@@ -206,18 +226,16 @@ std::unique_ptr<ChatterboxVCComponent> make_chatterbox_vc_component(
     const engine::core::ExecutionContext & execution_context,
     engine::assets::TensorStorageType component_weight_storage_type,
     bool mem_saver) {
-    auto s3_tokenizer = S3TokenizerComponent::load_from_source(
-        *assets.s3gen_weights,
-        execution_context,
-        component_weight_storage_type);
+    modules::S3TokenizerConfig tokenizer_config;
+    tokenizer_config.weight_storage_type = component_weight_storage_type;
+    modules::S3TokenizerRuntime s3_tokenizer(execution_context, *assets.s3gen_weights, tokenizer_config);
     engine::codecs::s3gen::S3GenConfig s3gen_config;
     auto s3gen = std::make_unique<engine::codecs::s3gen::S3GenRuntime>(
         assets.s3gen_weights, execution_context, s3gen_config,
         engine::codecs::s3gen::S3GenRuntimeOptions{component_weight_storage_type});
-    auto campplus_encoder = CAMPPlusEncoderComponent::load_from_source(
-        assets.s3gen_weights,
-        execution_context,
-        component_weight_storage_type);
+    auto campplus_encoder = std::make_unique<modules::CampplusEncoderRuntime>(
+        *assets.s3gen_weights, execution_context, modules::CampplusEncoderConfig{},
+        modules::CampplusEncoderOptions{component_weight_storage_type});
     release_tensor_storage(assets);
     return std::make_unique<ChatterboxVCComponent>(
         std::move(s3_tokenizer),
@@ -263,6 +281,7 @@ void validate_chatterbox_options(const runtime::SessionOptions & options) {
             key != "chatterbox.t3_weight_type" &&
             key != "chatterbox.multilingual_t3" &&
             key != "chatterbox.conditionals_cache_slots" &&
+            key != "chatterbox.vc_reference_cache_slots" &&
             key != "chatterbox.mem_saver" &&
             key != "chatterbox.encoder_condition_samples" &&
             key != "chatterbox.decoder_condition_samples" &&
@@ -318,6 +337,17 @@ std::size_t resolve_conditionals_cache_slots(const runtime::SessionOptions & opt
     return static_cast<std::size_t>(slots);
 }
 
+std::size_t resolve_vc_reference_cache_slots(const runtime::SessionOptions & options) {
+    const auto slots = runtime::parse_i64_option(
+        options.options,
+        {"chatterbox.vc_reference_cache_slots", "vc_reference_cache_slots"})
+        .value_or(1);
+    if (slots < 0) {
+        throw std::runtime_error("chatterbox.vc_reference_cache_slots must be non-negative");
+    }
+    return static_cast<std::size_t>(slots);
+}
+
 bool resolve_mem_saver(const runtime::SessionOptions & options) {
     if (const auto value = runtime::find_option(options.options, {"chatterbox.mem_saver", "mem_saver"})) {
         return runtime::parse_bool_option(*value, "chatterbox.mem_saver");
@@ -326,6 +356,12 @@ bool resolve_mem_saver(const runtime::SessionOptions & options) {
 }
 
 }  // namespace
+
+bool ChatterboxAudioBufferEqual::operator()(
+    const runtime::AudioBuffer & lhs,
+    const runtime::AudioBuffer & rhs) const {
+    return same_audio_buffer(lhs, rhs);
+}
 
 bool ChatterboxConditionalsCacheKeyEqual::operator()(
     const ChatterboxConditionalsCacheKey & lhs,
@@ -346,7 +382,8 @@ ChatterboxSession::ChatterboxSession(
       component_weight_storage_type_(resolve_component_weight_storage_type(this->options())),
       multilingual_t3_version_(resolve_multilingual_t3_version(this->options())),
       mem_saver_(resolve_mem_saver(this->options())),
-      conditionals_cache_(resolve_conditionals_cache_slots(this->options())) {
+      conditionals_cache_(resolve_conditionals_cache_slots(this->options())),
+      vc_reference_cache_(resolve_vc_reference_cache_slots(this->options())) {
     if (task_.task != runtime::VoiceTaskKind::Tts &&
         task_.task != runtime::VoiceTaskKind::VoiceCloning &&
         task_.task != runtime::VoiceTaskKind::VoiceConversion) {
@@ -392,9 +429,13 @@ void ChatterboxSession::prepare(const runtime::SessionPreparationRequest & reque
     }
     const auto session_config = make_voice_clone_config(request.options, request.text->language);
     voice_clone_config_ = session_config;
-    if (!component_ || !component_language_.has_value() || *component_language_ != session_config.language) {
+    // The component depends on the language only through the T3 it loads,
+    // English or multilingual, so a switch between two languages that share
+    // it keeps the component and the voices already prepared.
+    const bool multilingual = chatterbox_language_uses_multilingual_t3(session_config.language);
+    if (!component_ || component_multilingual_ != multilingual) {
         component_.reset();
-        component_language_.reset();
+        component_multilingual_.reset();
         component_ = make_chatterbox_component_for_language(
             *assets_,
             this->options(),
@@ -404,7 +445,7 @@ void ChatterboxSession::prepare(const runtime::SessionPreparationRequest & reque
             multilingual_t3_version_,
             mem_saver_,
             session_config.language);
-        component_language_ = session_config.language;
+        component_multilingual_ = multilingual;
         cached_conditionals_.reset();
         conditionals_cache_.clear();
     }
@@ -476,7 +517,21 @@ runtime::TaskResult ChatterboxSession::run_voice_conversion(const runtime::TaskR
     }
 
     const auto config = make_voice_conversion_config(request.options);
-    auto outputs = vc_component_->convert(source_audio, target_voice, config);
+    vc_component_->validate(source_audio, config);
+    ChatterboxVoiceConversionOutputs outputs;
+    if (const auto * target_ref = vc_reference_cache_.find(target_voice)) {
+        engine::debug::trace_log_scalar("chatterbox.vc.reference_cache_hit", 1);
+        outputs = vc_component_->convert(source_audio, *target_ref, config);
+    } else {
+        engine::debug::trace_log_scalar("chatterbox.vc.reference_cache_hit", 0);
+        const auto target_ref_start = std::chrono::steady_clock::now();
+        auto prepared = vc_component_->prepare_target(target_voice);
+        const double target_ref_ms = engine::debug::elapsed_ms(target_ref_start);
+        engine::debug::timing_log_scalar("chatterbox.vc.target_ref_ms", target_ref_ms);
+        outputs = vc_component_->convert(source_audio, prepared, config);
+        outputs.target_ref_ms = target_ref_ms;
+        vc_reference_cache_.put(std::move(target_voice), std::move(prepared));
+    }
     runtime::TaskResult result;
     result.audio_output = runtime::AudioBuffer{
         24000,

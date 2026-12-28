@@ -12,6 +12,9 @@ namespace engine::models::omnivoice {
 struct OmniVoiceReferenceAudioOptions {
     bool preprocess_prompt = true;
     bool has_reference_text = false;
+    // Raise a reference quieter than 0.1 RMS to 0.1 RMS before encoding. Models trained on
+    // references at their recorded level (Reverb-TTS) turn this off.
+    bool normalize_rms = true;
 };
 
 struct OmniVoiceHiggsAudioV2TokenizerRuntimeStats {
@@ -33,7 +36,8 @@ public:
         core::ExecutionContext & execution_context,
         size_t graph_arena_bytes,
         size_t weight_context_bytes,
-        engine::assets::TensorStorageType weight_storage_type);
+        engine::assets::TensorStorageType weight_storage_type,
+        engine::assets::TensorStorageType codebook_weight_storage_type = engine::assets::TensorStorageType::F32);
     ~OmniVoiceHiggsAudioV2TokenizerRuntime();
 
     OmniVoiceAudioTokens encode_reference_audio(

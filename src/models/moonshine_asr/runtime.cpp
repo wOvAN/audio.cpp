@@ -85,9 +85,7 @@ struct GgmlGallocrDeleter {
 
 struct GgmlBackendDeleter {
     void operator()(ggml_backend * backend) const noexcept {
-        if (backend != nullptr) {
-            ggml_backend_free(backend);
-        }
+        engine::core::free_backend(backend);
     }
 };
 
@@ -111,6 +109,9 @@ ggml_backend_t init_blas_backend_if_available(int threads) {
         }
         ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        if (backend != nullptr) {
+            engine::core::install_backend_cancellation_abort_hook(backend);
+        }
         if (backend != nullptr && threads > 0) {
             engine::core::set_backend_threads(backend, threads);
         }
@@ -136,17 +137,6 @@ MoonshineAttentionConfig attention_config(const MoonshineEncoderConfig & config)
         config.head_dim,
         0,
         10000.0F,
-    };
-}
-
-MoonshineAttentionConfig attention_config(const MoonshineDecoderConfig & config) {
-    return {
-        config.hidden_size,
-        config.heads,
-        config.kv_heads,
-        config.head_dim,
-        config.rotary_dim,
-        config.rope_theta,
     };
 }
 
@@ -396,45 +386,6 @@ engine::core::TensorValue build_decoder_mlp(
         .build(ctx, hidden, weights.mlp_fc2);
 }
 
-engine::core::TensorValue build_decoder_layer(
-    engine::core::ModuleBuildContext & ctx,
-    const MoonshineDecoderConfig & config,
-    const MoonshineDecoderLayerWeights & weights,
-    const engine::core::TensorValue & input,
-    const engine::core::TensorValue & memory,
-    const engine::core::TensorValue & positions) {
-    auto hidden = engine::modules::LayerNormModule({config.hidden_size, 1.0e-5F, true, false})
-                      .build(ctx, input, weights.input_norm);
-    hidden = build_attention(
-        ctx,
-        weights.self_attn,
-        hidden,
-        hidden,
-        attention_config(config),
-        std::nullopt,
-        true,
-        &positions);
-    auto x = engine::modules::AddModule().build(ctx, input, hidden);
-
-    hidden = engine::modules::LayerNormModule({config.hidden_size, 1.0e-5F, true, false})
-                 .build(ctx, x, weights.post_attention_norm);
-    hidden = build_attention(
-        ctx,
-        weights.cross_attn,
-        hidden,
-        memory,
-        attention_config(config),
-        std::nullopt,
-        false,
-        nullptr);
-    x = engine::modules::AddModule().build(ctx, x, hidden);
-
-    hidden = engine::modules::LayerNormModule({config.hidden_size, 1.0e-5F, true, false})
-                 .build(ctx, x, weights.final_norm);
-    hidden = build_decoder_mlp(ctx, config, weights, hidden);
-    return engine::modules::AddModule().build(ctx, x, hidden);
-}
-
 std::vector<float> prepare_compressed_frames(
     const std::vector<float> & audio,
     int64_t frame_length,
@@ -620,7 +571,7 @@ public:
         const auto compute_start = Clock::now();
         engine::core::write_tensor_f32(input_, frames);
         const ggml_status status = use_scheduler_
-            ? ggml_backend_sched_graph_compute(sched_.get(), graph_)
+            ? engine::core::compute_backend_sched_graph(sched_.get(), graph_)
             : engine::core::compute_graph(execution_context, graph_, plan_, "moonshine_asr.encoder");
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Moonshine encoder graph compute failed");

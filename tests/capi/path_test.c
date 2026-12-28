@@ -22,6 +22,26 @@
 #include <string.h>
 
 static int g_failures = 0;
+static int g_log_callback_called = 0;
+static int g_log_last_level = -1;
+static int g_print_logs = 0;
+
+static void test_log_callback(audiocpp_log_level level, const char * text, void * user_data) {
+    int * count = (int *)user_data;
+    if (count != NULL) {
+        (*count)++;
+    }
+    g_log_last_level = (int)level;
+    if (g_print_logs) fprintf(stderr, "%s\n", text);
+}
+
+static void test_stream_event_callback(const audiocpp_event * event, void * user_data) {
+    int * count = (int *)user_data;
+    (void)event;
+    if (count != NULL) {
+        (*count)++;
+    }
+}
 
 #define CHECK(cond, ...)                                         \
     do {                                                         \
@@ -174,6 +194,8 @@ static void run_once(audiocpp_session * session, const audio_clip * clip, segmen
         /* A VAD result carries no audio or text; NOT_AVAILABLE, not a crash. */
         CHECK(audiocpp_result_audio(result, NULL, NULL, NULL, NULL)
               == AUDIOCPP_ERR_NOT_AVAILABLE, "vad result claimed to have audio");
+        CHECK(audiocpp_result_custom_schema(result, NULL, NULL)
+              == AUDIOCPP_ERR_NOT_AVAILABLE, "vad result claimed to have custom schema output");
     }
 
     audiocpp_result_free(result);
@@ -203,6 +225,7 @@ int main(int argc, char ** argv) {
     size_t families, options, i;
     int found_family = 0;
 
+    g_print_logs = argc > 4 && strcmp(argv[4], "--log") == 0;
     memset(&clip, 0, sizeof(clip));
 
     printf("abi=%u build=%s backend=%s\n",
@@ -211,6 +234,8 @@ int main(int argc, char ** argv) {
                                      ((uint32_t)AUDIOCPP_ABI_VERSION_MINOR << 8) |
                                      (uint32_t)AUDIOCPP_ABI_VERSION_PATCH),
           "abi version mismatch between header and library");
+    CHECK(audiocpp_result_custom_schema(NULL, NULL, NULL) == AUDIOCPP_ERR_INVALID_ARGUMENT,
+          "NULL custom schema result was not rejected");
 
     /* Freeing NULL is documented as a no-op; cleanup paths rely on it. */
     audiocpp_registry_free(NULL);
@@ -220,6 +245,7 @@ int main(int argc, char ** argv) {
     audiocpp_request_free(NULL);
     audiocpp_options_free(NULL);
     audiocpp_event_free(NULL);
+
 
     if (!load_wav(audio_path, &clip)) return 1;
     printf("audio=%s frames=%zu rate=%d ch=%d\n",
@@ -244,8 +270,39 @@ int main(int argc, char ** argv) {
               "NULL out parameter was not rejected");
     }
 
+    /* Logging callback verification: assert that backend logs are intercepted */
+    {
+        audiocpp_model * dummy_model = NULL;
+        const char * dummy_path = "test_corrupt.gguf";
+        FILE * f = fopen(dummy_path, "wb");
+        CHECK(f != NULL, "failed to create temporary dummy GGUF file");
+        if (f != NULL) {
+            const char dummy_data[16] = {'G', 'G', 'U', 'F', 0};
+            fwrite(dummy_data, 1, sizeof(dummy_data), f);
+            fclose(f);
+
+            g_log_callback_called = 0;
+            g_log_last_level = -1;
+            audiocpp_log_set(test_log_callback, &g_log_callback_called);
+
+            /* Loading an invalid GGUF causes GGML to log error messages */
+            CHECK(audiocpp_model_load(registry, dummy_path, NULL, NULL, &dummy_model) != AUDIOCPP_OK,
+                  "corrupt model load unexpectedly succeeded");
+            CHECK(dummy_model == NULL, "model pointer was not NULL after failed load");
+            CHECK(g_log_callback_called > 0,
+                  "log callback was not invoked during invalid GGUF load (count=%d)",
+                  g_log_callback_called);
+            CHECK(g_log_last_level == AUDIOCPP_LOG_LEVEL_ERROR, "expected AUDIOCPP_LOG_LEVEL_ERROR (%d), got %d", AUDIOCPP_LOG_LEVEL_ERROR, g_log_last_level);
+
+            /* Restore default stderr logger */
+            audiocpp_log_set(NULL, NULL);
+            remove(dummy_path);
+        }
+    }
+
     /* An unknown family must be reported as such, not as a generic failure,
      * and must leave a message behind. */
+    if (g_print_logs) audiocpp_log_set(test_log_callback, NULL);
     {
         audiocpp_model * bogus = NULL;
         audiocpp_model_config bogus_config;
@@ -310,6 +367,28 @@ int main(int argc, char ** argv) {
               == AUDIOCPP_ERR_OUT_OF_RANGE, "out-of-range option was not rejected");
     }
 
+    /* A malformed option value is the caller's error, not a runtime failure. */
+    {
+        audiocpp_backend_config backend;
+        audiocpp_options * bad = audiocpp_options_create();
+        audiocpp_session * rejected = NULL;
+        audiocpp_status status;
+        backend.backend = backend_name;
+        backend.device = 0;
+        backend.threads = 2;
+        CHECK(bad != NULL, "audiocpp_options_create returned NULL");
+        CHECK_OK(audiocpp_options_set(bad, "threshold", "not-a-number"));
+        status = audiocpp_session_create(model, "vad", "offline", &backend, bad, &rejected);
+        CHECK(status == AUDIOCPP_ERR_INVALID_ARGUMENT,
+              "malformed option gave %s (%s), expected invalid argument",
+              audiocpp_status_string(status), audiocpp_last_error());
+        CHECK(strstr(audiocpp_last_error(), "threshold") != NULL,
+              "error does not name the option: %s", audiocpp_last_error());
+        CHECK(rejected == NULL, "failed session create still wrote an out handle");
+        audiocpp_session_free(rejected);
+        audiocpp_options_free(bad);
+    }
+
     {
         audiocpp_backend_config backend;
         backend.backend = backend_name;
@@ -319,6 +398,46 @@ int main(int argc, char ** argv) {
     }
     if (session == NULL) { fprintf(stderr, "no session; aborting\n"); return 1; }
     CHECK(strlen(audiocpp_session_family(session)) > 0, "session reports no family");
+    CHECK(audiocpp_session_backend(NULL, NULL, NULL, NULL, NULL) == AUDIOCPP_ERR_INVALID_ARGUMENT,
+          "NULL session accepted by audiocpp_session_backend");
+    {
+        const char * resolved_backend = NULL;
+        const char * device_name = NULL;
+        const char * device_desc = NULL;
+        int resolved_device = -1;
+        CHECK_OK(audiocpp_session_backend(session, &resolved_backend, &resolved_device,
+                                          &device_name, &device_desc));
+        CHECK(resolved_backend != NULL && strlen(resolved_backend) > 0,
+              "session reports empty backend");
+        CHECK(resolved_device >= 0, "session reports negative device %d", resolved_device);
+        CHECK(device_name != NULL && device_desc != NULL,
+              "session backend returned NULL device string");
+        CHECK_OK(audiocpp_session_backend(session, NULL, NULL, NULL, NULL));
+    }
+    {
+        audiocpp_backend_config best_cfg;
+        audiocpp_session * best_session = NULL;
+        const char * resolved_backend = NULL;
+        const char * device_name = NULL;
+        const char * device_desc = NULL;
+        int resolved_device = -1;
+        best_cfg.backend = "best";
+        best_cfg.device = 0;
+        best_cfg.threads = 2;
+        CHECK_OK(audiocpp_session_create(model, "vad", "offline", &best_cfg, NULL, &best_session));
+        if (best_session != NULL) {
+            CHECK_OK(audiocpp_session_backend(best_session, &resolved_backend, &resolved_device,
+                                              &device_name, &device_desc));
+            CHECK(resolved_backend != NULL && strlen(resolved_backend) > 0,
+                  "best session reports empty backend");
+            CHECK(resolved_backend != NULL && strcmp(resolved_backend, "best") != 0,
+                  "best session did not resolve to a concrete backend");
+            CHECK(resolved_device >= 0, "best session reports negative device %d", resolved_device);
+            CHECK(device_name != NULL && device_desc != NULL,
+                  "best session backend returned NULL device string");
+            audiocpp_session_free(best_session);
+        }
+    }
 
     run_once(session, &clip, &first);
     run_once(session, &clip, &second);
@@ -434,6 +553,24 @@ int main(int argc, char ** argv) {
             /* A streaming session must refuse the offline entry point. */
             CHECK(audiocpp_session_run(stream, NULL, &stream_result) == AUDIOCPP_ERR_NOT_AVAILABLE,
                   "streaming session accepted an offline run");
+            CHECK(audiocpp_session_supports_batch(NULL) == 0,
+                  "NULL session claimed batch support");
+            CHECK(audiocpp_session_supports_batch(stream) == 0,
+                  "streaming session claimed batch support");
+            CHECK(audiocpp_session_run_batch(stream, NULL, 0, NULL) == AUDIOCPP_ERR_NOT_AVAILABLE,
+                  "streaming session accepted batch run");
+            /* Stream event callback registration and clearing. */
+            {
+                int cb_count = 0;
+                CHECK(audiocpp_stream_set_event_callback(NULL, test_stream_event_callback, &cb_count)
+                      == AUDIOCPP_ERR_INVALID_ARGUMENT,
+                      "NULL session accepted stream event callback");
+                CHECK(audiocpp_stream_set_event_callback(session, test_stream_event_callback, &cb_count)
+                      == AUDIOCPP_ERR_NOT_AVAILABLE,
+                      "offline session accepted stream event callback");
+                CHECK_OK(audiocpp_stream_set_event_callback(stream, test_stream_event_callback, &cb_count));
+                CHECK_OK(audiocpp_stream_set_event_callback(stream, NULL, NULL));
+            }
             CHECK_OK(audiocpp_stream_reset(stream));
             audiocpp_session_free(stream);
         }

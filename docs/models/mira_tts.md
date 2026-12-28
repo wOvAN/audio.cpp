@@ -19,7 +19,7 @@ entry in the built-in download catalog. Convert a locally obtained upstream
 checkpoint with:
 
 ```bash
-python tools/community_models/convert_mira_tts.py /path/to/MiraTTS /path/to/mira-native
+python tools/gguf/mira_tts_weights_prepare.py /path/to/MiraTTS /path/to/mira-native
 audiocpp_gguf \
   --input language_model=/path/to/mira-native/language_model.safetensors \
   --input speaker_encoder=/path/to/mira-native/speaker_encoder.safetensors \
@@ -60,13 +60,15 @@ with the same audio do not rerun the speaker encoder. Increase the bounded cache
 with `--session-option reference_cache_slots=<n>`, or set it to `0` to disable
 reference reuse.
 
-## Session weight options
+## Session options
 
 Use these with `--session-option`; storage is selected at session creation.
-The legacy unprefixed names remain accepted.
+The three weight options also accept their previous unprefixed names.
 
 | Option | Default | Meaning |
 |---|---|---|
+| `mira_tts.vae_tile_frames` | `0` | Decoder tile size in latent frames. Zero disables tiling. Try `128` to reduce decoder workspace. Each tile includes automatic left and right context. FlashSR runs on the joined waveform. |
+| `mira_tts.vae_tile_overlap_frames` | `automatic` | Context per side for centered decoding. In latent frames. Requires the corresponding tile size. Omit to use the minimum safe context. |
 | `mira_tts.backbone_weight_type` | `native` | Language-model weight storage. |
 | `mira_tts.linear_weight_type` | `native` | Codec linear weight storage. |
 | `mira_tts.conv_weight_type` | `f32` | Codec convolution weight storage. |

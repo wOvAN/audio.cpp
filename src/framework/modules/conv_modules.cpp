@@ -6,6 +6,8 @@
 #include "engine/framework/modules/primitive_modules.h"
 #include "engine/framework/modules/structural_modules.h"
 
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -193,6 +195,13 @@ core::TensorValue depthwise_conv2d_weight(
 int64_t conv1d_output_frames(const Conv1dConfig & config, int64_t input_frames) {
     return (input_frames + 2 * config.padding - config.dilation * (config.kernel_size - 1) - 1) / config.stride + 1;
 }
+
+// Exchange BCT and BTC, materializing the result for kernels that require dense rows.
+core::TensorValue swap_conv1d_axes(core::ModuleBuildContext & ctx, const core::TensorValue & input) {
+    const auto transposed = TransposeModule({{0, 2, 1, 3}, 3}).build(ctx, input);
+    return core::ensure_backend_addressable_layout(ctx, transposed);
+}
+
 bool is_conv1d_pertap_fast_path_eligible(
     const core::ModuleBuildContext & ctx,
     const Conv1dConfig & config,
@@ -229,7 +238,8 @@ ggml_tensor * conv1d_pertap_gemm_channel_fast(
         out_channels);
     // accumulate-in-place GEMM only where the tensor-core mm kernel applies
     // (mirrors the Metal supports gate); otherwise keep the mul_mat + add chain
-    const bool use_acc = in_channels >= 64 && output_frames > 8;
+    const bool use_acc = ctx.backend_type == core::BackendType::Metal &&
+        in_channels >= 64 && output_frames > 8;
     ggml_tensor * acc = nullptr;
     for (int64_t tap = 0; tap < kernel_size; ++tap) {
         // columns[c, j] = input[tap * dilation + j, c]: contiguous column view of input_cf.
@@ -311,6 +321,12 @@ core::TensorValue add_bias_if_needed(
     core::validate_shape(*bias, core::TensorShape::from_dims({out_channels}), "bias");
     const auto output_contiguous = tensor_layout::ensure_contiguous_layout_if_needed(ctx, output);
     const auto bias_view = core::reshape_tensor(ctx, *bias, core::TensorShape::from_dims({1, out_channels, 1}));
+    // On CPU add an F32 bias by broadcasting: ggml_repeat would first materialize the whole [T, C] bias, which is a
+    // large share of the time of convolution-heavy decoders. Same additions, so the result is bit-exact.
+    if (ctx.backend_type == core::BackendType::Cpu && bias_view.tensor->type == GGML_TYPE_F32 &&
+        ggml_can_repeat(bias_view.tensor, output_contiguous.tensor)) {
+        return core::wrap_tensor(ggml_add(ctx.ggml, output_contiguous.tensor, bias_view.tensor), output.shape, GGML_TYPE_F32);
+    }
     const auto bias_expanded = core::wrap_tensor(ggml_repeat(ctx.ggml, bias_view.tensor, output_contiguous.tensor), output.shape, GGML_TYPE_F32);
     return core::wrap_tensor(ggml_add(ctx.ggml, output_contiguous.tensor, bias_expanded.tensor), output.shape, GGML_TYPE_F32);
 }
@@ -331,32 +347,50 @@ core::TensorValue add_4d_channel_bias_if_needed(
     return core::wrap_tensor(ggml_add(ctx.ggml, output_contiguous.tensor, bias_expanded.tensor), output.shape, GGML_TYPE_F32);
 }
 
+ggml_tensor * conv_transpose1d_col2im_matrix(
+    core::ModuleBuildContext & ctx,
+    const ConvTranspose1dWeights & weights,
+    const ConvTranspose1dConfig & config) {
+    if (weights.col2im_matrix) {
+        core::validate_shape(*weights.col2im_matrix,
+            core::TensorShape::from_dims({config.kernel_size * config.out_channels, config.in_channels}), "col2im matrix");
+        if (weights.col2im_matrix->type != GGML_TYPE_F32) {
+            throw std::runtime_error("ConvTranspose1dModule col2im matrix must be F32");
+        }
+        return weights.col2im_matrix->tensor;
+    }
+    auto weight = tensor_layout::ensure_contiguous_layout_if_needed(ctx, weights.weight);
+    if (weight.type != GGML_TYPE_F32) {
+        weight = core::wrap_tensor(ggml_cast(ctx.ggml, weight.tensor, GGML_TYPE_F32), weight.shape, GGML_TYPE_F32);
+    }
+    return ggml_reshape_2d(ctx.ggml,
+        ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, weight.tensor, 1, 2, 0, 3)),
+        config.in_channels, config.kernel_size * config.out_channels);
+}
+
 core::TensorValue build_conv_transpose1d_cuda_col2im_path(
     core::ModuleBuildContext & ctx,
     const ConvTranspose1dConfig & config,
     const core::TensorValue & input,
     const ConvTranspose1dWeights & weights,
-    const core::TensorShape & output_shape) {
+    const core::TensorShape & output_shape,
+    Conv1dLayout layout = Conv1dLayout::ChannelsFirst) {
     if (!is_conv_transpose1d_col2im_fast_path_eligible(ctx, config)) {
         throw std::runtime_error("ConvTranspose1dModule CUDA col2im path was requested for an ineligible config");
     }
+    const bool direct_channel_fast = layout == Conv1dLayout::ChannelsLast &&
+                                     ctx.backend_type == core::BackendType::Metal;
     const auto input_contiguous = core::ensure_backend_addressable_layout(ctx, input);
-    auto weight_contiguous = tensor_layout::ensure_contiguous_layout_if_needed(ctx, weights.weight);
-    if (weight_contiguous.type != GGML_TYPE_F32) {
-        weight_contiguous = core::wrap_tensor(ggml_cast(ctx.ggml, weight_contiguous.tensor, GGML_TYPE_F32), weight_contiguous.shape, GGML_TYPE_F32);
-    }
-    auto * weight_perm = ggml_reshape_2d(
-        ctx.ggml,
-        ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, weight_contiguous.tensor, 1, 2, 0, 3)),
-        config.in_channels,
-        config.kernel_size * config.out_channels);
+    auto * weight_perm = conv_transpose1d_col2im_matrix(ctx, weights, config);
     ggml_tensor * bias_matrix = nullptr;
     if (config.use_bias) {
         if (!weights.bias.has_value()) {
             throw std::runtime_error("ConvTranspose1dModule col2im fast path requires bias when use_bias is true");
         }
         core::validate_shape(*weights.bias, core::TensorShape::from_dims({config.out_channels}), "bias");
-        bias_matrix = ggml_reshape_2d(ctx.ggml, weights.bias->tensor, 1, config.out_channels);
+        bias_matrix = direct_channel_fast
+            ? ggml_reshape_2d(ctx.ggml, weights.bias->tensor, config.out_channels, 1)
+            : ggml_reshape_2d(ctx.ggml, weights.bias->tensor, 1, config.out_channels);
     }
     core::TensorValue output;
     for (int64_t batch_index = 0; batch_index < input.shape.dims[0]; ++batch_index) {
@@ -367,23 +401,43 @@ core::TensorValue build_conv_transpose1d_cuda_col2im_path(
             input_contiguous.tensor->ne[1],
             input_contiguous.tensor->nb[1],
             static_cast<size_t>(batch_index) * input_contiguous.tensor->nb[2]);
-        auto * transposed_input = ggml_cont(ctx.ggml, ggml_transpose(ctx.ggml, batch_input));
-        auto * columns = ggml_mul_mat(ctx.ggml, weight_perm, transposed_input);
-        auto * batch_output = ggml_col2im_1d(
-            ctx.ggml,
-            columns,
-            config.stride,
-            static_cast<int>(config.out_channels),
-            config.padding);
+        auto * channel_fast = layout == Conv1dLayout::ChannelsLast
+            ? batch_input : ggml_cont(ctx.ggml, ggml_transpose(ctx.ggml, batch_input));
+        auto * columns = ggml_mul_mat(ctx.ggml, weight_perm, channel_fast);
+        auto * batch_output = direct_channel_fast
+            ? ggml_col2im_1d_ext(
+                ctx.ggml,
+                columns,
+                config.stride,
+                static_cast<int>(config.out_channels),
+                config.padding,
+                GGML_COL2IM_1D_LAYOUT_CHANNELS_LAST)
+            : ggml_col2im_1d(
+                ctx.ggml,
+                columns,
+                config.stride,
+                static_cast<int>(config.out_channels),
+                config.padding);
         if (bias_matrix != nullptr) {
             batch_output = ggml_add(ctx.ggml, batch_output, bias_matrix);
         }
-        auto batch_value = core::wrap_tensor(
-            ggml_reshape_3d(ctx.ggml, batch_output, batch_output->ne[0], batch_output->ne[1], 1),
-            core::TensorShape::from_dims({1, config.out_channels, batch_output->ne[0]}),
-            GGML_TYPE_F32);
-        if (batch_value.shape.dims[2] != output_shape.dims[2]) {
-            throw std::runtime_error("ConvTranspose1dModule col2im fast path produced unexpected frame count");
+        core::TensorValue batch_value;
+        if (direct_channel_fast) {
+            batch_value = core::wrap_tensor(
+                ggml_reshape_3d(ctx.ggml, batch_output, batch_output->ne[0], batch_output->ne[1], 1),
+                core::TensorShape::from_dims({1, batch_output->ne[1], config.out_channels}),
+                GGML_TYPE_F32);
+            if (batch_value.shape.dims[1] != output_shape.dims[2]) {
+                throw std::runtime_error("ConvTranspose1dModule col2im fast path produced unexpected frame count");
+            }
+        } else {
+            batch_value = core::wrap_tensor(
+                ggml_reshape_3d(ctx.ggml, batch_output, batch_output->ne[0], batch_output->ne[1], 1),
+                core::TensorShape::from_dims({1, config.out_channels, batch_output->ne[0]}),
+                GGML_TYPE_F32);
+            if (batch_value.shape.dims[2] != output_shape.dims[2]) {
+                throw std::runtime_error("ConvTranspose1dModule col2im fast path produced unexpected frame count");
+            }
         }
         output = output.valid() ? ConcatModule({0}).build(ctx, output, batch_value) : batch_value;
     }
@@ -417,93 +471,10 @@ bool is_conv_transpose1d_col2im_fast_path_eligible(
            config.dilation == 1;
 }
 
-ggml_tensor * conv1d_pertap_channel_fast(
-    core::ModuleBuildContext & ctx,
-    const Conv1dWeights & weights,
-    ggml_tensor * input_cf,
-    const Conv1dConfig & config) {
-    if (ctx.ggml == nullptr || input_cf == nullptr) {
-        throw std::runtime_error("conv1d_pertap_channel_fast requires a ggml context and an input tensor");
-    }
-    if (config.padding != 0 || config.stride != 1) {
-        throw std::runtime_error("conv1d_pertap_channel_fast requires padding=0 and stride=1");
-    }
-    if (input_cf->type != GGML_TYPE_F32 || input_cf->ne[0] != config.in_channels ||
-        !ggml_is_contiguous(input_cf)) {
-        throw std::runtime_error("conv1d_pertap_channel_fast requires contiguous F32 [in_channels, frames] input");
-    }
-    auto weight = regular_conv_weight(ctx, weights.weight, "conv1d_pertap_channel_fast");
-    if (weight.type != GGML_TYPE_F32) {
-        weight = core::wrap_tensor(
-            ggml_cast(ctx.ggml, weight.tensor, GGML_TYPE_F32), weight.shape, GGML_TYPE_F32);
-    }
-    const int64_t output_frames = input_cf->ne[1] - config.dilation * (config.kernel_size - 1);
-    ggml_tensor * acc = conv1d_pertap_gemm_channel_fast(
-        ctx,
-        input_cf,
-        weight.tensor,
-        config.in_channels,
-        config.out_channels,
-        config.kernel_size,
-        config.dilation,
-        output_frames);
-    if (config.use_bias) {
-        if (!weights.bias.has_value()) {
-            throw std::runtime_error("conv1d_pertap_channel_fast requires bias when use_bias is true");
-        }
-        const auto bias = ensure_f32(ctx, *weights.bias);
-        core::validate_shape(bias, core::TensorShape::from_dims({config.out_channels}), "bias");
-        acc = ggml_add(ctx.ggml, acc, ggml_reshape_2d(ctx.ggml, bias.tensor, config.out_channels, 1));
-    }
-    return acc;
-}
-
-ggml_tensor * conv_transpose1d_col2im_channel_fast(
-    core::ModuleBuildContext & ctx,
-    const ConvTranspose1dWeights & weights,
-    ggml_tensor * input_cf,
-    const ConvTranspose1dConfig & config) {
-    if (!is_conv_transpose1d_col2im_fast_path_eligible(ctx, config)) {
-        throw std::runtime_error("conv_transpose1d_col2im_channel_fast called with an ineligible config");
-    }
-    if (input_cf == nullptr || input_cf->type != GGML_TYPE_F32 ||
-        input_cf->ne[0] != config.in_channels || !ggml_is_contiguous(input_cf)) {
-        throw std::runtime_error(
-            "conv_transpose1d_col2im_channel_fast requires contiguous F32 [in_channels, frames] input");
-    }
-    auto weight_contiguous = tensor_layout::ensure_contiguous_layout_if_needed(ctx, weights.weight);
-    if (weight_contiguous.type != GGML_TYPE_F32) {
-        weight_contiguous = core::wrap_tensor(
-            ggml_cast(ctx.ggml, weight_contiguous.tensor, GGML_TYPE_F32),
-            weight_contiguous.shape,
-            GGML_TYPE_F32);
-    }
-    auto * weight_perm = ggml_reshape_2d(
-        ctx.ggml,
-        ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, weight_contiguous.tensor, 1, 2, 0, 3)),
-        config.in_channels,
-        config.kernel_size * config.out_channels);
-    auto * columns = ggml_mul_mat(ctx.ggml, weight_perm, input_cf);
-    auto * output = ggml_col2im_1d(
-        ctx.ggml,
-        columns,
-        config.stride,
-        static_cast<int>(config.out_channels),
-        config.padding);
-    if (config.use_bias) {
-        if (!weights.bias.has_value()) {
-            throw std::runtime_error("conv_transpose1d_col2im_channel_fast requires bias when use_bias is true");
-        }
-        core::validate_shape(*weights.bias, core::TensorShape::from_dims({config.out_channels}), "bias");
-        output = ggml_add(
-            ctx.ggml,
-            output,
-            ggml_reshape_2d(ctx.ggml, weights.bias->tensor, 1, config.out_channels));
-    }
-    return output;
-}
-
 Conv1dModule::Conv1dModule(Conv1dConfig config) : config_(config) {
+    if (config_.impl == Conv1dImpl::PerTap && (config_.stride != 1 || config_.padding != 0 || config_.bf16_compute)) {
+        throw std::runtime_error("Conv1d per-tap lowering requires stride one, pre-padding and F32 compute");
+    }
     if (config_.in_channels <= 0 || config_.out_channels <= 0 || config_.kernel_size <= 0) {
         throw std::runtime_error("Conv1dConfig dimensions must be positive");
     }
@@ -520,6 +491,38 @@ const core::ModuleSchema & Conv1dModule::schema() const noexcept {
     return static_schema();
 }
 
+// The CPU custom op reads its parameters during execution. Allocate them in the graph arena.
+core::TensorValue Conv1dModule::build_direct(core::ModuleBuildContext & ctx, ggml_tensor * x,
+    const Conv1dWeights & weights) const {
+    auto * bias = config_.use_bias ? weights.bias.value().tensor : nullptr;
+    if (ctx.backend_type != core::BackendType::Cpu || config_.stride != 1 || config_.bf16_compute)
+        throw std::invalid_argument("Direct Conv1d requires CPU, stride one and F32 compute");
+    auto * params = new (ggml_new_buffer(ctx.ggml, sizeof(conv1d_direct::Params))) conv1d_direct::Params{};
+    params->in_channels = config_.in_channels;
+    params->out_channels = config_.out_channels;
+    params->kernel = config_.kernel_size;
+    params->dilation = config_.dilation;
+    params->pad_left = config_.padding + config_.direct_config.pad_left;
+    params->pad_right = config_.padding + config_.direct_config.pad_right;
+    params->isa = config_.direct_config.isa;
+    // Only pointwise projections can concatenate sequences without crossing a boundary.
+    const auto batches = x->ne[2];
+    const auto frames = x->ne[0];
+    const bool pointwise = params->kernel == 1 && !params->pad_left && !params->pad_right;
+    if (pointwise && batches > 1) {
+        auto * g = ctx.ggml;
+        x = ggml_cont(g, ggml_permute(g, x, 0, 2, 1, 3));
+        x = ggml_reshape_2d(g, x, frames * batches, params->in_channels);
+    }
+    auto * y = conv1d_direct::conv(ctx.ggml, x, nullptr, weights.weight.tensor, bias, nullptr, params);
+    if (ctx.module_instance_name) ggml_set_name(y, ctx.module_instance_name);
+    if (batches > 1) {
+        y = ggml_reshape_3d(ctx.ggml, y, frames, batches, params->out_channels);
+        y = ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, y, 0, 2, 1, 3));
+    }
+    return core::wrap_tensor(y, core::TensorShape::from_dims({batches, params->out_channels, y->ne[0]}));
+}
+
 core::TensorValue Conv1dModule::build(
     core::ModuleBuildContext & ctx,
     const core::TensorValue & input,
@@ -532,6 +535,9 @@ core::TensorValue Conv1dModule::build(
         input,
         core::TensorShape::from_dims({input.shape.dims[0], config_.in_channels, input.shape.dims[2]}),
         "input");
+    if (config_.impl == Conv1dImpl::Direct) {
+        return build_direct(ctx, input.tensor, weights);
+    }
     core::validate_shape(
         weights.weight,
         core::TensorShape::from_dims({config_.out_channels, config_.in_channels, config_.kernel_size}),
@@ -580,7 +586,16 @@ core::TensorValue Conv1dModule::build(
     }
     const auto weight_contiguous = regular_conv_weight(ctx, weights.weight, "Conv1dModule");
     core::TensorValue output;
-    if (is_conv1d_pertap_fast_path_eligible(ctx, config_, input) &&
+    if (config_.impl == Conv1dImpl::PerTap) {
+        const auto weight_f32 = ensure_f32(ctx, weight_contiguous);
+        const auto batch_shape = core::TensorShape::from_dims({1, config_.out_channels, output_shape.dims[2]});
+        for (int64_t batch = 0; batch < input.shape.dims[0]; ++batch) {
+            const auto batch_input = view_batch_matrix(ctx, input_contiguous, batch,
+                config_.in_channels, input.shape.dims[2]);
+            const auto batch_output = build_conv1d_pertap_fast_path(ctx, config_, batch_input, weight_f32, batch_shape);
+            output = output.valid() ? ConcatModule({0}).build(ctx, output, batch_output) : batch_output;
+        }
+    } else if (is_conv1d_pertap_fast_path_eligible(ctx, config_, input) &&
         weight_contiguous.type == GGML_TYPE_F32) {
         output = build_conv1d_pertap_fast_path(ctx, config_, input_contiguous, weight_contiguous, output_shape);
     } else if (input.shape.dims[0] == 1) {
@@ -621,6 +636,43 @@ core::TensorValue Conv1dModule::build(
     return output;
 }
 
+core::TensorValue Conv1dModule::build(core::ModuleBuildContext & ctx,
+    const core::TensorValue & input, const Conv1dWeights & weights, Conv1dLayout layout) const {
+    if (layout == Conv1dLayout::ChannelsFirst) return build(ctx, input, weights);
+    if (layout != Conv1dLayout::ChannelsLast) throw std::runtime_error("Invalid Conv1d layout");
+    if (!ctx.ggml) throw std::runtime_error("ModuleBuildContext.ggml is null");
+    core::validate_rank_between(input, 3, 3, "input");
+    core::validate_last_dim(input, config_.in_channels, "input");
+    if (config_.impl != Conv1dImpl::PerTap) {
+        auto x = swap_conv1d_axes(ctx, input);
+        // CPU im2col requires a unit frame stride even when GGML treats a singleton axis as contiguous.
+        if (ctx.backend_type == core::BackendType::Cpu && x.tensor->nb[0] != ggml_type_size(x.type)) {
+            x = core::wrap_tensor(ggml_cont(ctx.ggml, x.tensor), x.shape, x.type);
+        }
+        return swap_conv1d_axes(ctx, build(ctx, x, weights));
+    }
+    core::validate_shape(weights.weight, core::TensorShape::from_dims(
+        {config_.out_channels, config_.in_channels, config_.kernel_size}), "weight");
+    const auto frames = conv1d_output_frames(config_, input.shape.dims[1]);
+    const auto shape = core::TensorShape::from_dims({1, frames, config_.out_channels});
+    const auto activation = ensure_f32(ctx, tensor_layout::ensure_contiguous_layout_if_needed(ctx, input));
+    const auto weight = ensure_f32(ctx, regular_conv_weight(ctx, weights.weight, "Conv1dModule"));
+    core::TensorValue output;
+    for (int64_t batch = 0; batch < input.shape.dims[0]; ++batch) {
+        const auto matrix = view_batch_matrix(ctx, activation, batch, input.shape.dims[1], config_.in_channels);
+        auto * result = conv1d_pertap_gemm_channel_fast(ctx, matrix.tensor, weight.tensor,
+            config_.in_channels, config_.out_channels, config_.kernel_size, config_.dilation, frames);
+        const auto value = core::wrap_tensor(result, shape, GGML_TYPE_F32);
+        output = output.valid() ? ConcatModule({0}).build(ctx, output, value) : value;
+    }
+    if (config_.use_bias) {
+        if (!weights.bias) throw std::runtime_error("Conv1d bias is required");
+        core::validate_shape(*weights.bias, core::TensorShape::from_dims({config_.out_channels}), "bias");
+        output.tensor = ggml_add(ctx.ggml, output.tensor, ensure_f32(ctx, *weights.bias).tensor);
+    }
+    return output;
+}
+
 const core::ModuleSchema & Conv1dModule::static_schema() noexcept {
     return kConv1dSchema;
 }
@@ -632,6 +684,19 @@ Conv2dModule::Conv2dModule(Conv2dConfig config) : config_(config) {
     if (config_.stride_height <= 0 || config_.stride_width <= 0 || config_.dilation_height <= 0 || config_.dilation_width <= 0) {
         throw std::runtime_error("Conv2d stride and dilation must be positive");
     }
+    if (config_.cuda_f16_output && !config_.cuda_cudnn) {
+        throw std::runtime_error("FP16 Conv2D output requires cuDNN lowering");
+    }
+}
+
+Conv2dModule::Conv2dModule(Conv2dConfig config, bool cuda_cudnn, bool cuda_f16_output) : Conv2dModule(config) {
+    config_.cuda_cudnn = cuda_cudnn;
+    config_.cuda_f16_output = cuda_f16_output;
+}
+
+Conv2dModule::Conv2dModule(Conv2dConfig config, bool cuda_cudnn, bool cuda_f16_output,
+                         bool metal_per_tap) : Conv2dModule(config, cuda_cudnn, cuda_f16_output) {
+    config_.metal_per_tap = metal_per_tap;
 }
 
 const Conv2dConfig & Conv2dModule::config() const noexcept {
@@ -640,6 +705,17 @@ const Conv2dConfig & Conv2dModule::config() const noexcept {
 
 const core::ModuleSchema & Conv2dModule::schema() const noexcept {
     return static_schema();
+}
+
+bool Conv2dModule::uses_implicit_gemm(core::BackendType backend, ggml_type input, ggml_type weight) const noexcept {
+    if (!config_.implicit_gemm || config_.cuda_cudnn || config_.impl == Conv2dImpl::Direct) return false;
+    if (weight != GGML_TYPE_F16 && weight != GGML_TYPE_F32) return false;
+    if (backend == core::BackendType::Vulkan) return true;
+    if (backend == core::BackendType::Metal) return input == GGML_TYPE_F32 && config_.in_channels % 32 == 0;
+#ifndef GGML_USE_MUSA
+    if (core::uses_ggml_cuda_or_hip_backend(backend)) return input == GGML_TYPE_F32 && weight == GGML_TYPE_F16;
+#endif
+    return false;
 }
 
 core::TensorValue Conv2dModule::build(
@@ -675,10 +751,102 @@ core::TensorValue Conv2dModule::build(
             config_.padding_width,
             config_.dilation_width),
     });
+    const auto height = output_shape.dims[2];
+    const auto width = output_shape.dims[3];
+    const bool implicit = uses_implicit_gemm(ctx.backend_type, input.type, weights.weight.type);
+    if (implicit && ctx.backend_type != core::BackendType::Vulkan) {
+        const bool cuda_hip = core::uses_ggml_cuda_or_hip_backend(ctx.backend_type);
+        auto * w = regular_conv_weight(ctx, weights.weight, "Conv2dModule").tensor;
+        auto * x = cuda_hip ? tensor_layout::ensure_contiguous_layout_if_needed(ctx, input).tensor : input.tensor;
+        auto * result = ggml_conv_2d_direct(ctx.ggml, w, x,
+            config_.stride_width, config_.stride_height, config_.padding_width, config_.padding_height,
+            config_.dilation_width, config_.dilation_height);
+        if (cuda_hip)
+            ggml_conv_2d_direct_set_cuda_implicit(result);
+        else
+            ggml_conv_2d_direct_set_metal_implicit(ctx.ggml, result);
+        if (config_.use_bias) {
+            if (!weights.bias) throw std::runtime_error("bias is required when Conv2dConfig.use_bias is true");
+            core::validate_shape(*weights.bias, core::TensorShape::from_dims({config_.out_channels}), "bias");
+            result = ggml_add(ctx.ggml, result,
+                ggml_reshape_4d(ctx.ggml, weights.bias->tensor, 1, 1, config_.out_channels, 1));
+        }
+        return core::wrap_tensor(result, output_shape);
+    }
+    if (config_.metal_per_tap && ctx.backend_type == core::BackendType::Metal &&
+        input.type == GGML_TYPE_F32 && weights.weight.type == GGML_TYPE_F32 &&
+        config_.in_channels >= 64 && config_.out_channels > 8 && width > 8 && !config_.cuda_cudnn) {
+        // Metal's FP32 accumulate kernel needs tap depth >= 64; small outputs favor im2col.
+        // Channel-fast tap views avoid materializing im2col. Each tap accumulates
+        // into the same FP32 output.
+        auto * x = core::ensure_backend_addressable_layout(ctx, input).tensor;
+        x = ggml_pad_ext(ctx.ggml, x, config_.padding_width, config_.padding_width, config_.padding_height, config_.padding_height, 0, 0, 0, 0);
+        x = ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, x, 1, 2, 0, 3));
+        auto * w = weights.weight.tensor;
+        w = ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, w, 1, 2, 0, 3));
+        ggml_tensor * result = nullptr;
+        for (int64_t ky = 0; ky < config_.kernel_height; ++ky) {
+            for (int64_t kx = 0; kx < config_.kernel_width; ++kx) {
+                auto * columns = ggml_view_4d(ctx.ggml, x, config_.in_channels, width, height, input.shape.dims[0],
+                    x->nb[1] * config_.stride_width, x->nb[2] * config_.stride_height, x->nb[3],
+                    ky * config_.dilation_height * x->nb[2] + kx * config_.dilation_width * x->nb[1]);
+                auto * kernel = ggml_view_2d(ctx.ggml, w, config_.in_channels, config_.out_channels, w->nb[3],
+                    ky * w->nb[2] + kx * w->nb[1]);
+                result = result ? ggml_mul_mat_acc(ctx.ggml, kernel, columns, result) : ggml_mul_mat(ctx.ggml, kernel, columns);
+            }
+        }
+        result = ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, result, 2, 0, 1, 3));
+        if (config_.use_bias) {
+            if (!weights.bias) throw std::runtime_error("bias is required when Conv2dConfig.use_bias is true");
+            core::validate_shape(*weights.bias, core::TensorShape::from_dims({config_.out_channels}), "bias");
+            result = ggml_add(ctx.ggml, result,
+                ggml_reshape_4d(ctx.ggml, weights.bias->tensor, 1, 1, config_.out_channels, 1));
+        }
+        return core::wrap_tensor(result, output_shape);
+    }
+    if (config_.cuda_cudnn) {
+        const auto input_contiguous = tensor_layout::ensure_contiguous_layout_if_needed(ctx, input);
+        const auto weight_contiguous = regular_conv_weight(ctx, weights.weight, "Conv2dModule");
+        if (ctx.backend_type != core::BackendType::Cuda || weight_contiguous.type != GGML_TYPE_F16) {
+            throw std::runtime_error("cuDNN Conv2D requires CUDA and F16 weights");
+        }
+        auto * f16_input = input_contiguous.type == GGML_TYPE_F16 ? input_contiguous.tensor :
+            ggml_cast(ctx.ggml, input_contiguous.tensor, GGML_TYPE_F16);
+        auto * f16_output = ggml_conv_2d_direct(ctx.ggml, weight_contiguous.tensor, f16_input,
+            config_.stride_width, config_.stride_height, config_.padding_width, config_.padding_height,
+            config_.dilation_width, config_.dilation_height);
+        ggml_conv_2d_direct_set_cudnn(f16_output);
+        if (config_.use_bias) {
+            if (!weights.bias.has_value()) {
+                throw std::runtime_error("bias is required when Conv2dConfig.use_bias is true");
+            }
+            core::validate_shape(*weights.bias, core::TensorShape::from_dims({config_.out_channels}), "bias");
+            if (config_.cuda_f16_output) {
+                ggml_conv_2d_direct_set_cudnn_bias(f16_output,
+                    ggml_cast(ctx.ggml, weights.bias->tensor, GGML_TYPE_F16));
+            }
+        }
+        auto output = config_.cuda_f16_output
+            ? core::wrap_tensor(f16_output, output_shape, GGML_TYPE_F16)
+            : core::wrap_tensor(ggml_cast(ctx.ggml, f16_output, GGML_TYPE_F32), output_shape, GGML_TYPE_F32);
+        if (config_.use_bias && !config_.cuda_f16_output) {
+            const auto output_contiguous = tensor_layout::ensure_contiguous_layout_if_needed(ctx, output);
+            const auto bias_view = core::reshape_tensor(
+                ctx, *weights.bias, core::TensorShape::from_dims({1, config_.out_channels, 1, 1}));
+            const auto bias_expanded =
+                core::wrap_tensor(ggml_repeat(ctx.ggml, bias_view.tensor, output_contiguous.tensor), output.shape, GGML_TYPE_F32);
+            output = core::wrap_tensor(
+                ggml_add(ctx.ggml, output_contiguous.tensor, bias_expanded.tensor), output.shape, GGML_TYPE_F32);
+        }
+        return output;
+    }
+
     const auto input_contiguous = ensure_f32(ctx, tensor_layout::ensure_contiguous_layout_if_needed(ctx, input));
     const auto weight_contiguous = regular_conv_weight(ctx, weights.weight, "Conv2dModule");
+    // Vulkan implements GGML_OP_CONV_2D as tiled implicit GEMM.
+    const bool direct = config_.impl == Conv2dImpl::Direct || implicit;
     auto output = core::wrap_tensor(
-        ggml_conv_2d(
+        (direct ? ggml_conv_2d_direct : ggml_conv_2d)(
             ctx.ggml,
             weight_contiguous.tensor,
             input_contiguous.tensor,
@@ -704,11 +872,67 @@ core::TensorValue Conv2dModule::build(
     return output;
 }
 
+core::TensorValue Conv2dModule::build(core::ModuleBuildContext & ctx,
+    const core::TensorValue & input, const Conv2dWeights & weights, Conv2dLayout layout) const {
+    if (layout == Conv2dLayout::ChannelsFirst) return build(ctx, input, weights);
+    if (layout != Conv2dLayout::ChannelsLast) throw std::runtime_error("Invalid Conv2d layout");
+    if (!ctx.ggml) throw std::runtime_error("ModuleBuildContext.ggml is null");
+    core::validate_rank_between(input, 4, 4, "input");
+    core::validate_last_dim(input, config_.in_channels, "input");
+    auto canonical = TransposeModule({{0, 3, 1, 2}, 4}).build(ctx, input);
+    canonical = core::ensure_backend_addressable_layout(ctx, canonical);
+    const bool native_layout = ctx.backend_type == core::BackendType::Metal ||
+        (config_.impl == Conv2dImpl::ChannelFast && ctx.backend_type == core::BackendType::Cpu &&
+         input.type == GGML_TYPE_F32 && weights.weight.type == GGML_TYPE_F32);
+    if (!native_layout || config_.cuda_cudnn || config_.metal_per_tap || config_.implicit_gemm) {
+        auto output = build(ctx, canonical, weights);
+        output = TransposeModule({{0, 2, 3, 1}, 4}).build(ctx, output);
+        return core::ensure_backend_addressable_layout(ctx, output);
+    }
+    core::validate_shape(weights.weight, core::TensorShape::from_dims({config_.out_channels,
+        config_.in_channels, config_.kernel_height, config_.kernel_width}), "weight");
+    if (config_.use_bias) {
+        if (!weights.bias) throw std::runtime_error("bias is required when Conv2dConfig.use_bias is true");
+        core::validate_shape(*weights.bias, core::TensorShape::from_dims({config_.out_channels}), "bias");
+    }
+    const auto x = ensure_f32(ctx, canonical);
+    const auto w = regular_conv_weight(ctx, weights.weight, "Conv2dModule");
+    // Emit channel-fast output directly instead of materializing BCHW.
+    auto * columns = ggml_im2col(ctx.ggml, w.tensor, x.tensor,
+        config_.stride_width, config_.stride_height, config_.padding_width, config_.padding_height,
+        config_.dilation_width, config_.dilation_height, true, w.type);
+    auto * output = ggml_mul_mat(ctx.ggml,
+        ggml_reshape_2d(ctx.ggml, w.tensor, columns->ne[0], config_.out_channels),
+        ggml_reshape_2d(ctx.ggml, columns, columns->ne[0], columns->ne[1] * columns->ne[2] * columns->ne[3]));
+    output = ggml_reshape_4d(ctx.ggml, output, config_.out_channels,
+        columns->ne[1], columns->ne[2], columns->ne[3]);
+    if (config_.use_bias) output = ggml_add(ctx.ggml, output, weights.bias->tensor);
+    return core::wrap_tensor(output, core::TensorShape::from_dims({columns->ne[3],
+        columns->ne[2], columns->ne[1], config_.out_channels}), GGML_TYPE_F32);
+}
+
 const core::ModuleSchema & Conv2dModule::static_schema() noexcept {
     return kConv2dSchema;
 }
 
 Conv3dModule::Conv3dModule(Conv3dConfig config) : config_(config) {
+    if (config_.cuda_replicate_depth_left < -1 ||
+        (config_.cuda_replicate_depth_left >= 0 &&
+         (!config_.cuda_cudnn || config_.cuda_replicate_depth_left > 2LL * config_.padding_depth))) {
+        throw std::runtime_error("Invalid cuDNN Conv3D replicated depth padding");
+    }
+    if (config_.cuda_prepacked_weights && !config_.cuda_cudnn) {
+        throw std::runtime_error("Prepacked Conv3D weights require cuDNN lowering");
+    }
+    if (config_.cuda_f16_output && !config_.cuda_cudnn) {
+        throw std::runtime_error("FP16 Conv3D output requires cuDNN lowering");
+    }
+    if (config_.cuda_f16_output && config_.cuda_bf16_round) {
+        throw std::runtime_error("FP16 Conv3D output cannot be combined with BF16 rounding");
+    }
+    if (config_.cuda_bf16_round && !config_.cuda_cudnn) {
+        throw std::runtime_error("Conv3dConfig.cuda_bf16_round requires cuda_cudnn");
+    }
     if (config_.in_channels <= 0 || config_.out_channels <= 0 || config_.kernel_depth <= 0 || config_.kernel_height <= 0 ||
         config_.kernel_width <= 0) {
         throw std::runtime_error("Conv3dConfig dimensions must be positive");
@@ -745,6 +969,18 @@ core::TensorValue Conv3dModule::build(
             {config_.out_channels * config_.in_channels, config_.kernel_depth, config_.kernel_height, config_.kernel_width}),
         "weight");
 
+    if (config_.cuda_cudnn) {
+        if (ctx.backend_type != core::BackendType::Cuda || weights.weight.type != GGML_TYPE_F16 ||
+            (input.type != GGML_TYPE_F16 && input.type != GGML_TYPE_F32)) {
+            throw std::runtime_error("cuDNN Conv3D requires CUDA, F16 weights, and F16 or F32 input");
+        }
+        if (config_.padding_width < 0 || config_.padding_height < 0 || config_.padding_depth < 0 ||
+            config_.in_channels > std::numeric_limits<int>::max() ||
+            config_.out_channels > std::numeric_limits<int>::max() ||
+            batch <= 0 || batch > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("cuDNN Conv3D requires non-negative padding and int-sized channel/batch dimensions");
+        }
+    }
     const auto output_shape = core::TensorShape::from_dims({
         batch * config_.out_channels,
         conv3d_output_dim(
@@ -766,9 +1002,26 @@ core::TensorValue Conv3dModule::build(
             config_.padding_width,
             config_.dilation_width),
     });
-    const auto input_contiguous = ensure_f32(ctx, tensor_layout::ensure_contiguous_layout_if_needed(ctx, input));
+    const auto input_contiguous = config_.cuda_cudnn
+        ? tensor_layout::ensure_contiguous_layout_if_needed(ctx, input)
+        : ensure_f32(ctx, tensor_layout::ensure_contiguous_layout_if_needed(ctx, input));
     const auto weight_contiguous = regular_conv_weight(ctx, weights.weight, "Conv3dModule");
+    const auto k = config_.kernel_width;
+    const bool implicit = !config_.cuda_cudnn &&
+        ((config_.implicit_gemm && ctx.backend_type == core::BackendType::Cuda) ||
+         (config_.metal_implicit_gemm && ctx.backend_type == core::BackendType::Metal)) &&
+        weights.weight.type == GGML_TYPE_F16 && input.type == GGML_TYPE_F32 &&
+        (k == 3 || k == 7) && config_.kernel_height == k && config_.kernel_depth == k &&
+        config_.padding_width == k / 2 && config_.padding_height == k / 2 && config_.padding_depth == k / 2 &&
+        config_.stride_width == 1 && config_.stride_height == 1 && config_.stride_depth == 1 &&
+        config_.dilation_width == 1 && config_.dilation_height == 1 && config_.dilation_depth == 1;
     auto output = core::wrap_tensor(
+        (config_.cuda_cudnn || implicit) ? (config_.cuda_f16_output ? ggml_conv_3d_direct_f16 : ggml_conv_3d_direct)(
+            ctx.ggml, weight_contiguous.tensor, input_contiguous.tensor,
+            config_.stride_width, config_.stride_height, config_.stride_depth,
+            config_.padding_width, config_.padding_height, config_.padding_depth,
+            config_.dilation_width, config_.dilation_height, config_.dilation_depth,
+            static_cast<int>(config_.in_channels), static_cast<int>(batch), static_cast<int>(config_.out_channels)) :
         ggml_conv_3d(
             ctx.ggml,
             weight_contiguous.tensor,
@@ -784,7 +1037,27 @@ core::TensorValue Conv3dModule::build(
             config_.dilation_height,
             config_.dilation_depth),
         output_shape,
-        GGML_TYPE_F32);
+        config_.cuda_f16_output ? GGML_TYPE_F16 : GGML_TYPE_F32);
+    if (implicit) {
+        if (ctx.backend_type == core::BackendType::Metal) ggml_conv_3d_direct_set_metal_implicit(output.tensor);
+        else ggml_conv_3d_direct_set_cuda_implicit(output.tensor);
+    }
+    if (config_.cuda_cudnn) {
+        ggml_tensor * bias = nullptr;
+        if (config_.use_bias) {
+            if (!weights.bias.has_value()) {
+                throw std::runtime_error("bias is required when Conv3dConfig.use_bias is true");
+            }
+            core::validate_shape(*weights.bias, core::TensorShape::from_dims({config_.out_channels}), "bias");
+            if (weights.bias->type != GGML_TYPE_F32) {
+                throw std::runtime_error("cuDNN Conv3D requires F32 bias");
+            }
+            bias = tensor_layout::ensure_contiguous_layout_if_needed(ctx, *weights.bias).tensor;
+        }
+        ggml_conv_3d_direct_set_cudnn(output.tensor, bias, config_.cuda_bf16_round, config_.cuda_prepacked_weights,
+                                           config_.cuda_replicate_depth_left);
+        return output;
+    }
     if (config_.use_bias) {
         if (!weights.bias.has_value()) {
             throw std::runtime_error("bias is required when Conv3dConfig.use_bias is true");
@@ -1047,6 +1320,44 @@ core::TensorValue DepthwiseConv2dModule::build(
     return output;
 }
 
+core::TensorValue DepthwiseConv2dModule::build(core::ModuleBuildContext & ctx,
+    const core::TensorValue & input, const Conv2dWeights & weights, Conv2dLayout layout) const {
+    if (layout == Conv2dLayout::ChannelsFirst) return build(ctx, input, weights);
+    if (layout != Conv2dLayout::ChannelsLast) throw std::runtime_error("Invalid DepthwiseConv2d layout");
+    if (!ctx.ggml) throw std::runtime_error("ModuleBuildContext.ggml is null");
+    core::validate_rank_between(input, 4, 4, "input");
+    core::validate_last_dim(input, config_.channels, "input");
+    const bool native_channels_last = ctx.backend_type == core::BackendType::Metal ||
+        (config_.impl == Conv2dImpl::ChannelFast && ctx.backend_type == core::BackendType::Cpu &&
+         input.type == GGML_TYPE_F32 && weights.weight.type == GGML_TYPE_F32);
+    if (!native_channels_last) {
+        auto canonical = TransposeModule({{0, 3, 1, 2}, 4}).build(ctx, input);
+        auto output = build(ctx, core::ensure_backend_addressable_layout(ctx, canonical), weights);
+        output = TransposeModule({{0, 2, 3, 1}, 4}).build(ctx, output);
+        return core::ensure_backend_addressable_layout(ctx, output);
+    }
+    core::validate_shape(weights.weight, core::TensorShape::from_dims({config_.channels, 1,
+        config_.kernel_height, config_.kernel_width}), "weight");
+    if (config_.use_bias) {
+        if (!weights.bias) throw std::runtime_error("bias is required when DepthwiseConv2dConfig.use_bias is true");
+        core::validate_shape(*weights.bias, core::TensorShape::from_dims({config_.channels}), "bias");
+    }
+    const auto x = ensure_f32(ctx, core::ensure_backend_addressable_layout(ctx, input));
+    auto * w = depthwise_conv2d_weight(ctx, weights.weight).tensor;
+    // Channel-fast dispatch requires matching kernel-tap strides.
+    w = ggml_permute(ctx.ggml, ggml_cont(ctx.ggml, ggml_permute(ctx.ggml, w, 2, 3, 1, 0)), 3, 2, 0, 1);
+    auto * output = ggml_conv_2d_dw_direct(ctx.ggml, w, ggml_permute(ctx.ggml, x.tensor, 2, 0, 1, 3),
+        config_.stride_width, config_.stride_height, config_.padding_width, config_.padding_height,
+        config_.dilation_width, config_.dilation_height);
+    output = ggml_permute(ctx.ggml, output, 1, 2, 0, 3);
+    if (config_.use_bias) output = ggml_add(ctx.ggml, output, weights.bias->tensor);
+    return core::wrap_tensor(output, core::TensorShape::from_dims({input.shape.dims[0],
+        conv2d_output_dim(input.shape.dims[1], config_.kernel_height, config_.stride_height,
+            config_.padding_height, config_.dilation_height),
+        conv2d_output_dim(input.shape.dims[2], config_.kernel_width, config_.stride_width,
+            config_.padding_width, config_.dilation_width), config_.channels}), GGML_TYPE_F32);
+}
+
 const core::ModuleSchema & DepthwiseConv2dModule::static_schema() noexcept {
     return kDepthwiseConv2dSchema;
 }
@@ -1119,6 +1430,28 @@ core::TensorValue ConvTranspose1dModule::build(
         output = add_bias_if_needed(ctx, output, config_.out_channels, weights.bias);
     }
     return output;
+}
+
+core::TensorValue ConvTranspose1dModule::build(core::ModuleBuildContext & ctx,
+    const core::TensorValue & input, const ConvTranspose1dWeights & weights, Conv1dLayout layout) const {
+    if (layout == Conv1dLayout::ChannelsFirst) return build(ctx, input, weights);
+    if (layout != Conv1dLayout::ChannelsLast) throw std::runtime_error("Invalid ConvTranspose1d layout");
+    if (!ctx.ggml) throw std::runtime_error("ModuleBuildContext.ggml is null");
+    core::validate_rank_between(input, 3, 3, "input");
+    core::validate_last_dim(input, config_.in_channels, "input");
+    if (!is_conv_transpose1d_col2im_fast_path_eligible(ctx, config_)) {
+        return swap_conv1d_axes(ctx, build(ctx, swap_conv1d_axes(ctx, input), weights));
+    }
+    core::validate_shape(weights.weight, core::TensorShape::from_dims(
+        {config_.in_channels, config_.out_channels, config_.kernel_size}), "weight");
+    const auto output_shape = core::TensorShape::from_dims({input.shape.dims[0], config_.out_channels,
+        conv_transpose1d_output_frames(config_, input.shape.dims[1])});
+    const auto output = build_conv_transpose1d_cuda_col2im_path(ctx, config_, ensure_f32(ctx, input), weights,
+        output_shape, layout);
+    if (layout == Conv1dLayout::ChannelsLast && ctx.backend_type == core::BackendType::Metal) {
+        return output;
+    }
+    return swap_conv1d_axes(ctx, output);
 }
 
 const core::ModuleSchema & ConvTranspose1dModule::static_schema() noexcept {

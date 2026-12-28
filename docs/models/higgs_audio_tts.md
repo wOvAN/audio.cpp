@@ -5,6 +5,10 @@ the framework chunker for long text and keeps the reference prompt state in the
 model session. Use `clon` for voice-cloning requests; the existing `tts` route
 remains an alias to the same model path for compatibility.
 
+For chunked generation without reference audio, the first generated chunk's
+audio codes and transcript condition the remaining chunks to preserve its voice.
+This reference is local to the request; supplied reference audio takes precedence.
+
 ## Install
 
 The model manager installs the Q8_0 standalone GGUF package by default:
@@ -49,9 +53,12 @@ audiocpp_cli --task clon --family higgs_audio_tts --model models/Higgs-Audio-v3-
 | Option | Values | Default | Meaning |
 |---|---|---:|---|
 | `max_tokens` | integer >= 0 | `2048` | Maximum generated AR tokens; zero uses the default. Must not exceed the configured context length. |
+| `allow_incomplete_generation` | boolean | `false` | Return generated audio with a warning instead of failing when `max_tokens` is reached before EOC. Audio may be truncated or contain silence/noise. |
+| `retry_on_token_limit` | boolean | `false` | Retry an offline chunk once with full prefill and a fresh seed if it reaches `max_tokens` before EOC. |
 | `temperature` | float | `0.8` | AR sampling temperature. Must be positive. |
 | `top_p` | float | `0.8` | AR nucleus sampling probability. Must be positive. |
 | `top_k` | integer | `30` | AR top-k sampling limit. |
+| `filter_nan_logits` | boolean | `false` | Filter NaN and infinity during greedy and stochastic top-k selection. All-invalid logits still fail. |
 | `repetition_penalty` | float | `1.1` | Accepted for Python API compatibility; audio sampling does not consume this value. Compatibility-only, but must be finite and positive. |
 | `seed` | integer >= 0 | random | Torch sampling seed; omitted chooses a random seed. |
 | `reference_text` | text | empty string | Transcript accompanying reference audio. |
@@ -59,6 +66,25 @@ audiocpp_cli --task clon --family higgs_audio_tts --model models/Higgs-Audio-v3-
 | `text_chunk_mode` | `default`, `tag_aware`, `japanese`, `endline` | `default` | Framework text chunking mode. |
 | `stream_frames_per_event` | integer >= 1 | `32` | Streaming audio frame cap; each codec frame contains 40 ms of audio. |
 | `stream_chunk_policy` | `grow`, `fixed` | `grow` | Start with one frame and grow to the cap, or emit fixed-size chunks. Streaming only. |
+
+If mixed finite and non-finite logits disrupt greedy or stochastic top-k sampling, try
+`--request-option filter_nan_logits=true`, or `"filter_nan_logits": true` in the
+server request's `options`. Greedy sampling (`top_k=1`) then selects the highest
+finite logit. It does not repair invalid model output; all-invalid logits still fail.
+
+For best-effort output when the model does not finish within the token budget, use
+`--request-option allow_incomplete_generation=true`. On the server, set
+`"allow_incomplete_generation": true` in the request's `options` object.
+This applies to offline and streaming generation.
+
+For offline synthesis with a short token budget, set
+`--request-option retry_on_token_limit=true` or `"retry_on_token_limit": true`
+in the server request's `options`. Each chunk gets at most two attempts with
+the same `max_tokens` limit. A retry recomputes prompt KV and uses `seed + 1`
+when a seed was supplied, or draws another random seed. With
+`allow_incomplete_generation=true`, the first attempt follows the best-effort
+path at the limit. Streaming uses a single attempt because audio can already
+have been emitted.
 
 ## Streaming
 
@@ -82,22 +108,23 @@ the request's `options` object. They are not applied to offline generation.
 
 Try `--session-option higgs_audio_tts.reference_prefill_mode=exact` for excessive
 repetition or unexpectedly long, mostly silent output on repeated voice-cloning
-requests. In server configuration, set
-`"session_options": {"higgs_audio_tts.reference_prefill_mode": "exact"}` on the model entry.
-This preserves reference-KV reuse and leaves full-prompt prefill and AR decoding
-unchanged. It may increase prefill time and is not a general generation-quality fix.
+requests. If the problem persists with `exact`, use `full` to recompute the
+autoregressive prompt KV for each chunk. Full prefill costs more time per chunk
+and keeps the encoded voice reference cached according to `reference_cache_slots`.
+In server configuration, set
+`"session_options": {"higgs_audio_tts.reference_prefill_mode": "full"}` on the model entry.
 The mode is fixed for the session and applies to offline and streaming generation.
 
 | Option | Values | Default | Meaning |
 |---|---|---:|---|
-| `higgs_audio_tts.reference_prefill_mode` | `auto`, `exact` | `auto` | Cached-reference prefill attention; `auto` preserves existing behavior, `exact` enables the workaround described above. |
+| `higgs_audio_tts.reference_prefill_mode` | `auto`, `exact`, `full` | `auto` | `auto` uses the default cached-suffix attention. `exact` uses exact attention for the cached suffix. `full` recomputes prompt KV on each chunk. |
 | `higgs_audio_tts.weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | Shared AR and codec weight storage type. |
 | `higgs_audio_tts.ar_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | shared setting | Autoregressive decoder weight storage override. |
 | `higgs_audio_tts.codec_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | shared setting | Audio codec weight storage override. |
-| `higgs_audio_tts.ar_weight_context_mb` | integer MiB >= 1 | not set | AR weight context size. |
-| `higgs_audio_tts.codec_weight_context_mb` | integer MiB >= 1 | `1536` | Codec weight context size. |
-| `higgs_audio_tts.ar_decode_graph_arena_mb` | integer MiB >= 1 | `512` | AR decode graph arena size. |
-| `higgs_audio_tts.codec_decode_graph_arena_mb` | integer MiB >= 1 | `128` | Codec decode graph arena size. |
-| `higgs_audio_tts.codec_encode_graph_arena_mb` | integer MiB >= 1 | `256` | Reference-audio codec encode graph arena size. |
+| `higgs_audio_tts.ar_weight_context_mb` | integer MiB >= 1 | `8` | AR weight context size. |
+| `higgs_audio_tts.codec_weight_context_mb` | integer MiB >= 1 | `8` | Codec weight context size. |
+| `higgs_audio_tts.ar_decode_graph_arena_mb` | integer MiB >= 1 | `32` | AR decode graph arena size. |
+| `higgs_audio_tts.codec_decode_graph_arena_mb` | integer MiB >= 1 | `32` | Codec decode graph arena size. |
+| `higgs_audio_tts.codec_encode_graph_arena_mb` | integer MiB >= 1 | `32` | Reference-audio codec encode graph arena size. |
 | `higgs_audio_tts.reference_cache_slots` | integer >= 0 | `1` | Encoded reference-audio cache slots; `0` disables reuse. |
 | `higgs_audio_tts.attention` | `auto`, `flash`, `eager` | `auto` | Attention kernel. `auto` uses flash except on Volta/Turing GPUs (e.g. V100), where it falls back to eager to avoid missing MMA kernels. |

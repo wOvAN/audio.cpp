@@ -35,8 +35,8 @@ struct ChatterboxVoiceConversionOutputs {
 class ChatterboxVCComponent {
 public:
     ChatterboxVCComponent(
-        engine::models::chatterbox::S3TokenizerComponent tokenizer_component,
-        engine::models::chatterbox::CAMPPlusEncoderComponent speaker_encoder,
+        modules::S3TokenizerRuntime tokenizer_component,
+        std::unique_ptr<modules::CampplusEncoderRuntime> speaker_encoder,
         std::unique_ptr<engine::codecs::s3gen::S3GenRuntime> s3gen,
         ChatterboxPromptPrepConfig prompt_prep_config,
         bool mem_saver = false);
@@ -46,9 +46,23 @@ public:
         const runtime::AudioBuffer & target_voice,
         const ChatterboxVoiceConversionConfig & config = {}) const;
 
+    // Rejects invalid settings or source audio, before any target is prepared.
+    void validate(
+        const runtime::AudioBuffer & source_audio,
+        const ChatterboxVoiceConversionConfig & config) const;
+
+    // The target speaker's prepared reference, reusable for every
+    // conversion into that voice.
+    EmbedReferenceOutputs prepare_target(const runtime::AudioBuffer & target_voice) const;
+
+    ChatterboxVoiceConversionOutputs convert(
+        const runtime::AudioBuffer & source_audio,
+        const EmbedReferenceOutputs & target_ref,
+        const ChatterboxVoiceConversionConfig & config = {}) const;
+
 private:
-    engine::models::chatterbox::S3TokenizerComponent tokenizer_;
-    engine::models::chatterbox::CAMPPlusEncoderComponent speaker_encoder_;
+    modules::S3TokenizerRuntime tokenizer_;
+    std::unique_ptr<modules::CampplusEncoderRuntime> speaker_encoder_;
     std::unique_ptr<engine::codecs::s3gen::S3GenRuntime> s3gen_;
     ChatterboxPromptPrepConfig prompt_prep_config_;
     bool mem_saver_ = false;

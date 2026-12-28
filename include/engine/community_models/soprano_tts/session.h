@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/model_spec/metadata.h"
+#include <chrono>
 #include "engine/framework/runtime/model.h"
 #include "engine/framework/runtime/session_base.h"
 #include "engine/community_models/soprano_tts/assets.h"
@@ -42,7 +43,6 @@ public:
     runtime::StreamingPolicy streaming_policy() const override;
     void start_stream(const runtime::TaskRequest & request) override;
     std::optional<runtime::StreamEvent> next_stream_event() override;
-    void set_stream_event_sink(runtime::StreamEventCallback sink) override;
     runtime::TaskResult finish_stream() override;
     void reset() override;
     runtime::StreamEvent process_audio_chunk(const runtime::AudioChunk & chunk) override;
@@ -56,8 +56,8 @@ private:
     std::vector<SopranoRequest> streaming_requests_;
     size_t streaming_index_ = 0;
     std::vector<runtime::AudioBuffer> streaming_chunks_;
+    std::chrono::steady_clock::time_point stream_wall_start_{};
     bool streaming_started_ = false;
-    runtime::StreamEventCallback stream_sink_;
 
     runtime::TaskSpec task_;
     std::shared_ptr<const SopranoTTSAssets> assets_;

@@ -1,13 +1,23 @@
+#include "test_cpu_threads.h"
+#include "engine/framework/modules/asr_helpers.h"
+#include "engine/framework/modules/speech_encoders/conformer_encoder_runtime.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/backend_weight_store.h"
+#include "engine/framework/core/prepared_graph.h"
+#include "engine/framework/debug/profiler.h"
 #include "engine/framework/modules/attention_modules.h"
 #include "engine/framework/modules/activation_modules.h"
+#include "engine/framework/modules/conditioning_modules.h"
 #include "engine/framework/modules/conformer_modules.h"
 #include "engine/framework/modules/convnext_modules.h"
 #include "engine/framework/modules/primitive_modules.h"
+#include "engine/framework/modules/positional_modules.h"
 #include "engine/framework/modules/structural_modules.h"
 #include "engine/framework/modules/weight_binding.h"
 #include "engine/framework/runtime/graph_optimizer.h"
+
+#include <ggml-alloc.h>
+#include "vulkan_q4_f32_tiles_test_util.h"
 
 #include <cmath>
 #include <cstring>
@@ -102,7 +112,7 @@ std::vector<float> project_sequence(
 }
 
 struct CpuModuleRunner {
-    engine::core::BackendConfig backend_config{engine::core::BackendType::Cpu, 0, 4};
+    engine::core::BackendConfig backend_config{engine::core::BackendType::Cpu, 0, engine::test::cpu_threads(4)};
     ggml_backend_t backend = nullptr;
     ggml_backend_buffer_t buffer = nullptr;
     ggml_context * ggml = nullptr;
@@ -165,6 +175,164 @@ struct CpuModuleRunner {
 
 using ModuleRunner = CpuModuleRunner;
 
+void test_batched_linear_projection() {
+    using namespace engine;
+    using core::TensorShape;
+    const std::vector<float> weights{2, -1, 1, 1, 0, 2};
+    const std::vector<float> bias{0.5f, -1};
+    std::vector<float> values(12 * 3);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<float>(i) - 17;
+
+    for (const auto shape : {TensorShape::from_dims({3, 4, 3}), TensorShape::from_dims({2, 3, 2, 3})}) {
+        CpuModuleRunner runner;
+        const auto input = runner.make_f32(shape);
+        const auto weight = runner.make_f32(TensorShape::from_dims({2, 3}));
+        const auto offset = runner.make_f32(TensorShape::from_dims({2}));
+        modules::LinearConfig config{3, 2, shape.rank == 4};
+        const modules::LinearWeights params{weight, offset};
+        const auto flat = modules::LinearModule(config).build(runner.ctx, input, params);
+        config.preserve_batch_dims = true;
+        const auto batched = modules::LinearModule(config).build(runner.ctx, input, params);
+        core::validate_shape(batched, shape.with_last_dim(2), "batched projection");
+        // Output shape alone cannot distinguish a batched matmul from a reshaped flat one.
+        for (const auto & output : {flat, batched}) {
+            const auto * op = output.tensor;
+            while (op->op == GGML_OP_RESHAPE || op->op == GGML_OP_ADD) op = op->src[0];
+            require(op->op == GGML_OP_MUL_MAT, "expected a projection");
+            if (output.tensor == flat.tensor) {
+                require(op->ne[1] == 12, "default projection flattens rows");
+            } else {
+                require(op->ne[1] == input.tensor->ne[1] && op->ne[2] == input.tensor->ne[2] &&
+                    op->ne[3] == input.tensor->ne[3], "batched projection preserves leading dimensions");
+            }
+        }
+        runner.allocate_tensors();
+        core::write_tensor_f32(input, values);
+        core::write_tensor_f32(weight, weights);
+        core::write_tensor_f32(offset, bias);
+        auto expected = project_sequence(values, 12, 3, weights, 2);
+        if (config.use_bias)
+            for (size_t i = 0; i < expected.size(); ++i) expected[i] += bias[i % 2];
+        require_allclose(runner.run_f32(flat), expected, 0, "flat projection");
+        require_allclose(runner.run_f32(batched), expected, 0, "batched projection");
+    }
+}
+
+void test_factorized_linear_projection() {
+    using engine::core::TensorShape;
+    using engine::core::write_tensor_f32;
+    CpuModuleRunner runner;
+    const auto input = runner.make_f32(TensorShape::from_dims({1, 2, 3}));
+    const auto first = runner.make_f32(TensorShape::from_dims({2, 3}));
+    const auto last = runner.make_f32(TensorShape::from_dims({3, 2}));
+    const auto bias = runner.make_f32(TensorShape::from_dims({3}));
+    const auto output = engine::modules::LinearModule({3, 3, true})
+        .build(runner.ctx, input, {last, bias, first});
+    require(output.shape.rank == input.shape.rank && output.shape.dims == input.shape.dims, "factorized projection preserves leading dimensions");
+    runner.allocate_tensors();
+    write_tensor_f32(input, {1, 2, 3, -1, 1, 2});
+    write_tensor_f32(first, {2, -1, 1, 1, 0, 2});
+    write_tensor_f32(last, {1, 2, -1, 1, 3, -2});
+    write_tensor_f32(bias, {0.5F, -1, 2});
+    require_allclose(runner.run_f32(output), {17.5F, 3, -3, 5.5F, 3, -7}, 1e-6F,
+        "factorized projection with output bias");
+}
+
+void test_factorized_linear_cuda_f16_graph() {
+    using namespace engine;
+    using core::TensorShape;
+    CpuModuleRunner runner;
+    auto ctx = runner.ctx;
+    // Exercise CUDA graph construction on hosts without a CUDA device.
+    ctx.backend_type = core::BackendType::Cuda;
+    const auto input = core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({4, 8}));
+    const auto first = core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({6, 8}));
+    const auto last = core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({10, 6}));
+    const auto bias = runner.make_f32(TensorShape::from_dims({10}));
+    modules::LinearConfig config{8, 10, true};
+    config.cuda_f16_output = true;
+
+    const auto output = modules::LinearModule(config).build(ctx, input, {last, bias, first});
+    core::validate_shape(output, TensorShape::from_dims({4, 10}), "factorized FP16 output");
+    require(output.tensor->type == GGML_TYPE_F16, "factorized CUDA projection must preserve FP16 output");
+}
+
+void test_linear_vulkan_q4_0_f32_lowering_opt_in() {
+    using namespace engine;
+    using core::TensorShape;
+    require(!modules::LinearConfig{}.vulkan_q4_0_f32_activation_lowering,
+            "Vulkan Q4_0 F32 activation lowering must be opt-in");
+
+    const auto find_mul_mat = [](ggml_tensor * node) -> ggml_tensor * {
+        while (node != nullptr && node->op != GGML_OP_MUL_MAT) {
+            node = node->src[0];
+        }
+        return node;
+    };
+
+    CpuModuleRunner runner;
+    auto ctx = runner.ctx;
+    ctx.backend_type = core::BackendType::Vulkan;
+    const auto input = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({4, 32}));
+    const auto weight = core::make_tensor(ctx, GGML_TYPE_Q4_0, TensorShape::from_dims({10, 32}));
+
+    {
+        modules::LinearConfig config{32, 10, false};
+        const auto out = modules::LinearModule(config).build(ctx, input, {weight, std::nullopt});
+        ggml_tensor * mm = find_mul_mat(out.tensor);
+        require(mm != nullptr && mm->op_params[1] == GGML_MUL_MAT_LOWERING_DEFAULT,
+                "default LinearConfig must keep default matmul lowering");
+    }
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_f32_activation_lowering = true;
+        const auto out = modules::LinearModule(config).build(ctx, input, {weight, std::nullopt});
+        ggml_tensor * mm = find_mul_mat(out.tensor);
+        require(mm != nullptr && mm->op_params[1] == GGML_MUL_MAT_LOWERING_VULKAN_F32_INPUTS,
+                "vulkan_f32_activation_lowering must keep VULKAN_F32_INPUTS lowering");
+    }
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_q4_0_f32_activation_lowering = true;
+        const auto out = modules::LinearModule(config).build(ctx, input, {weight, std::nullopt});
+        ggml_tensor * mm = find_mul_mat(out.tensor);
+        require(mm != nullptr && mm->op_params[1] == GGML_MUL_MAT_LOWERING_VULKAN_Q4_0_F32_INPUTS,
+                "vulkan_q4_0_f32_activation_lowering must set VULKAN_Q4_0_F32_INPUTS lowering");
+    }
+    const auto expect_throws = [&](modules::LinearConfig config, const char * label) {
+        bool threw = false;
+        try {
+            (void) modules::LinearModule(config).build(ctx, input, {weight, std::nullopt});
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        require(threw, label);
+    };
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_f32_activation_lowering = true;
+        config.vulkan_q4_0_f32_activation_lowering = true;
+        expect_throws(config, "combining Vulkan F32 and Q4_0 F32 activation lowerings must throw");
+    }
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_q4_0_f32_activation_lowering = true;
+        config.metal_f32_activation_lowering = true;
+        expect_throws(config, "combining Vulkan Q4_0 F32 and Metal F32 activation lowerings must throw");
+    }
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_q4_0_f32_activation_lowering = true;
+        config.cuda_nvfp4_f16_activation_lowering = true;
+        expect_throws(config, "combining Vulkan Q4_0 F32 and CUDA NVFP4 activation lowerings must throw");
+    }
+}
+
+void test_vulkan_q4_0_f32_tile_configurations() {
+    std::string error;
+    require(check_vulkan_q4_0_f32_tile_configurations(error), error);
+}
+
 std::vector<float> make_patterned_f32(size_t count, float phase, float scale) {
     std::vector<float> values(count, 0.0f);
     for (size_t i = 0; i < count; ++i) {
@@ -219,6 +387,8 @@ engine::runtime::GraphOptimizationBackend graph_optimizer_backend_for_test(engin
             return engine::runtime::GraphOptimizationBackend::Gpu;
         case engine::core::BackendType::Vulkan:
         case engine::core::BackendType::Metal:
+        case engine::core::BackendType::WebGPU:
+        case engine::core::BackendType::Sycl:
         case engine::core::BackendType::BestAvailable:
             return engine::runtime::GraphOptimizationBackend::Other;
     }
@@ -234,6 +404,99 @@ void set_runner_backend(ModuleRunner & runner, engine::core::BackendType type) {
     runner.backend = engine::core::init_backend(runner.backend_config);
 }
 
+void test_cuda_f16_lowerings_default_off() {
+    using namespace engine;
+    require(!modules::LinearConfig{}.cuda_f16_output, "FP16 Linear must be opt-in");
+    require(!modules::NormConfig{}.cuda_f16_output, "FP16 LayerNorm must be opt-in");
+    require(!modules::GroupNormConfig{}.cuda_f16_output, "FP16 GroupNorm must be opt-in");
+    require(!modules::Conv2dConfig{}.cuda_cudnn && !modules::Conv2dConfig{}.cuda_f16_output,
+        "cuDNN Conv2D and FP16 output must be opt-in");
+    static_assert(static_cast<int>(modules::ScaledDotProductAttentionLowering::ExplicitCpuPerHead) == 3);
+    (void) []() -> modules::SiluModule { return {}; }();
+    (void) []() -> modules::AddModule { return {}; }();
+    (void) []() -> modules::MulModule { return {}; }();
+}
+
+void test_mul_optional_broadcasting() {
+    using namespace engine;
+    using core::TensorShape;
+    struct Case {
+        TensorShape shape, rhs_shape;
+        std::vector<float> input, rhs, expected;
+    };
+    const std::vector<Case> cases = {
+        {TensorShape::from_dims({2, 3}), TensorShape::from_dims({2, 3}),
+         {1, -2, 3, 4, -5, 6}, {2, -1, .5F, 4, 2, -.5F}, {2, 2, 1.5F, 16, -10, -3}},
+        {TensorShape::from_dims({2, 3}), TensorShape::from_dims({1}),
+         {1, -2, 3, 4, -5, 6}, {-2}, {-2, 4, -6, -8, 10, -12}},
+        {TensorShape::from_dims({2, 3}), TensorShape::from_dims({1, 3}),
+         {1, -2, 3, 4, -5, 6}, {2, -1, .5F}, {2, 2, 1.5F, 8, 5, 3}},
+        {TensorShape::from_dims({2, 3}), TensorShape::from_dims({2, 1}),
+         {1, -2, 3, 4, -5, 6}, {2, -1}, {2, -4, 6, -4, 5, -6}},
+        {TensorShape::from_dims({2, 2, 3}), TensorShape::from_dims({1, 2, 1}),
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, {2, -1},
+         {2, 4, 6, -4, -5, -6, 14, 16, 18, -10, -11, -12}},
+        {TensorShape::from_dims({4, 2}), TensorShape::from_dims({2, 2}),
+         {1, 2, 3, 4, 5, 6, 7, 8}, {2, -1, 3, .5F}, {2, -2, 9, 2, 10, -6, 21, 4}},
+    };
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto & c = cases[i];
+        CpuModuleRunner runner;
+        const auto input = runner.make_f32(c.shape), rhs = runner.make_f32(c.rhs_shape);
+        std::optional<core::TensorValue> strict;
+        bool rejected = false;
+        try {
+            strict = modules::MulModule().build(runner.ctx, input, rhs);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        require(rejected == (i != 0), "Mul default shape validation changed");
+        const auto output = modules::MulModule(true).build(runner.ctx, input, rhs);
+        core::validate_shape(output, c.shape, "Mul broadcast output");
+        require(output.type == GGML_TYPE_F32, "Mul output type changed");
+        auto * graph = ggml_new_graph_custom(runner.ggml, kTestGraphNodes, false);
+        ggml_build_forward_expand(graph, output.tensor);
+        for (int node = 0; node < ggml_graph_n_nodes(graph); ++node)
+            require(ggml_graph_node(graph, node)->op != GGML_OP_REPEAT, "Mul materialized a broadcast");
+        runner.allocate_tensors();
+        core::write_tensor_f32(input, c.input);
+        core::write_tensor_f32(rhs, c.rhs);
+        require_allclose(runner.run_f32(output), c.expected, 0, "Mul optional broadcast");
+        if (strict) require_allclose(runner.run_f32(*strict), c.expected, 0, "Mul unchanged default");
+    }
+    CpuModuleRunner runner;
+    const auto input = runner.make_f32(TensorShape::from_dims({2, 3}));
+    for (const auto & shape : {TensorShape::from_dims({4, 3}), TensorShape::from_dims({1, 2})}) {
+        bool rejected = false;
+        try {
+            (void)modules::MulModule(true).build(runner.ctx, input, runner.make_f32(shape));
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        require(rejected, "Mul accepted incompatible RHS broadcasting");
+    }
+}
+
+
+void test_mul_preserved_views() {
+    using namespace engine;
+    CpuModuleRunner runner;
+    const auto packed = runner.make_f32(core::TensorShape::from_dims({2, 6}));
+    const auto lhs = modules::SliceModule({1, 0, 3}).build(runner.ctx, packed);
+    const auto rhs = modules::SliceModule({1, 3, 3}).build(runner.ctx, packed);
+    const auto output = modules::MulModule(false, true).build(runner.ctx, lhs, rhs);
+    require(output.tensor->src[0] == lhs.tensor && output.tensor->src[1] == rhs.tensor,
+            "Mul preserved views were materialized");
+    const auto broadcast_rhs = modules::SliceModule({0, 1, 1}).build(runner.ctx, rhs);
+    const auto broadcast = modules::MulModule(true, true).build(runner.ctx, lhs, broadcast_rhs);
+    const auto original = modules::MulModule().build(runner.ctx, lhs, rhs);
+    runner.allocate_tensors();
+    core::write_tensor_f32(packed, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+    require_allclose(runner.run_f32(output), {4, 10, 18, 70, 88, 108}, 0, "Mul strided views");
+    require_allclose(runner.run_f32(original), {4, 10, 18, 70, 88, 108}, 0, "Mul default view handling");
+    require_allclose(runner.run_f32(broadcast), {10, 22, 36, 70, 88, 108}, 0, "Mul strided broadcast");
+}
+
 void test_graph_optimizer_elides_metadata_nodes_without_changing_output() {
     CpuModuleRunner runner;
     auto input = runner.make_f32(engine::core::TensorShape::from_dims({2, 2}));
@@ -246,7 +509,11 @@ void test_graph_optimizer_elides_metadata_nodes_without_changing_output() {
     ggml_cgraph * graph = ggml_new_graph_custom(runner.ggml, kTestGraphNodes, false);
     ggml_build_forward_expand(graph, output.tensor);
 
-    const auto report = engine::runtime::optimize_graph(*graph);
+    // Safe here because the tensors are allocated without ggml_gallocr.
+    engine::runtime::GraphOptimizationOptions options;
+    options.enabled = true;
+    options.elide_metadata_only_ops = true;
+    const auto report = engine::runtime::optimize_graph(*graph, options);
     require(report.nodes_before > report.nodes_after, "graph optimizer should reduce node count");
     require(report.metadata_only_nodes_elided == 1, "graph optimizer should elide one reshape node");
 
@@ -359,6 +626,111 @@ void test_graph_optimizer_unary_broadcast_scale_matches_repeat() {
     } else {
         std::cout << "encoder_module_test: skipping cuda unary broadcast scale\n";
     }
+}
+
+void test_graph_optimizer_keeps_view_lifetimes() {
+    // Each step reads one buffer twice, directly and through a view. ggml_gallocr has to see the view, or it gives
+    // the buffer to the first reader while the view still needs it.
+    auto run_case = [](engine::runtime::GraphOptimizationBackend optimizer_backend, const std::string & label) {
+        ModuleRunner runner;
+        set_runner_backend(runner, engine::core::BackendType::Cpu);
+        ggml_context * g = runner.ctx.ggml;
+
+        auto input = runner.make_f32(engine::core::TensorShape::from_dims({8}));
+        ggml_set_input(input.tensor);
+        ggml_tensor * x = ggml_scale(g, input.tensor, 1.0f);
+        for (int step = 0; step < 3; ++step) {
+            ggml_tensor * doubled = ggml_add(g, x, x);
+            x = ggml_add(g, ggml_scale(g, doubled, 3.0f), ggml_view_1d(g, doubled, 8, 0));
+        }
+        ggml_set_output(x);
+
+        ggml_cgraph * graph = ggml_new_graph_custom(runner.ggml, kTestGraphNodes, false);
+        ggml_build_forward_expand(graph, x);
+        engine::runtime::optimize_graph(*graph, optimizer_backend, true);
+        std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator(
+            ggml_gallocr_new(ggml_backend_get_default_buffer_type(runner.backend)), ggml_gallocr_free);
+        require(ggml_gallocr_alloc_graph(allocator.get(), graph), "allocate view lifetime graph with " + label);
+
+        const std::vector<float> values = make_patterned_f32(8, 0.3f, 1.0f);
+        engine::core::write_tensor_f32(input, values);
+        ggml_backend_graph_compute(runner.backend, graph);
+        std::vector<float> expected = values;
+        for (float & value : expected) {
+            value *= 512.0f;
+        }
+        std::vector<float> actual;
+        engine::core::read_tensor_f32_into(x, actual);
+        require_allclose(actual, expected, 1.0e-3f, "view lifetime graph with " + label);
+    };
+    run_case(engine::runtime::GraphOptimizationBackend::Cpu, "cpu options");
+    run_case(engine::runtime::GraphOptimizationBackend::Gpu, "gpu options");
+}
+
+void test_graph_optimizer_keeps_copies_that_back_views() {
+    // reshape(cont(x)) with x already contiguous, then strided even/odd views (rotary-style pairs). The views keep
+    // the CONT as view_src, so folding it must not leave them without storage under ggml_gallocr.
+    auto run_case = [](engine::core::BackendType backend_type,
+                       engine::runtime::GraphOptimizationBackend optimizer_backend,
+                       const std::string & label) {
+        ModuleRunner runner;
+        set_runner_backend(runner, backend_type);
+        ggml_context * g = runner.ctx.ggml;
+
+        auto input = runner.make_f32(engine::core::TensorShape::from_dims({3, 8}));
+        ggml_set_input(input.tensor);
+        ggml_tensor * x = ggml_scale(g, input.tensor, 1.0f);
+        ggml_tensor * pairs = ggml_reshape_3d(g, ggml_cont(g, x), 2, 4, 3);
+        ggml_tensor * even = ggml_view_3d(g, pairs, 1, 4, 3, pairs->nb[1], pairs->nb[2], 0);
+        ggml_tensor * odd = ggml_view_3d(g, pairs, 1, 4, 3, pairs->nb[1], pairs->nb[2], ggml_element_size(pairs));
+        ggml_tensor * output = ggml_mul(g, even, odd);
+        ggml_set_output(output);
+
+        ggml_cgraph * graph = ggml_new_graph_custom(runner.ggml, kTestGraphNodes, false);
+        ggml_build_forward_expand(graph, output);
+        auto options = engine::runtime::graph_optimization_options_for_backend(optimizer_backend, true);
+        // Runtimes that allocate with ggml_gallocr keep views in the schedule.
+        options.elide_metadata_only_ops = false;
+        engine::runtime::optimize_graph(*graph, options);
+
+        std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator(
+            ggml_gallocr_new(ggml_backend_get_default_buffer_type(runner.backend)), ggml_gallocr_free);
+        require(ggml_gallocr_alloc_graph(allocator.get(), graph), "allocate view-of-copy graph on " + label);
+        for (const ggml_tensor * view : {pairs, even, odd}) {
+            require(view->view_src->buffer != nullptr && view->data != nullptr,
+                    "graph optimizer left a view of a folded copy without storage on " + label);
+        }
+
+        const std::vector<float> values = make_patterned_f32(24, 0.3f, 1.0f);
+        engine::core::write_tensor_f32(input, values);
+        ggml_backend_graph_compute(runner.backend, graph);
+
+        std::vector<float> expected(12);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            expected[i] = values[2 * i] * values[2 * i + 1];
+        }
+        std::vector<float> actual;
+        engine::core::read_tensor_f32_into(output, actual);
+        require_allclose(actual, expected, 0.0f, "view of folded copy " + label);
+    };
+
+    run_case(engine::core::BackendType::Cpu, engine::runtime::GraphOptimizationBackend::Cpu, "cpu");
+    run_case(engine::core::BackendType::Cpu, engine::runtime::GraphOptimizationBackend::Gpu, "cpu with gpu options");
+    if (backend_is_available(engine::core::BackendType::Cuda)) {
+        run_case(engine::core::BackendType::Cuda, engine::runtime::GraphOptimizationBackend::Gpu, "cuda");
+    } else {
+        std::cout << "encoder_module_test: skipping cuda view of folded copy\n";
+    }
+
+    // A copy that no view aliases is still folded.
+    ModuleRunner runner;
+    auto input = runner.make_f32(engine::core::TensorShape::from_dims({4}));
+    ggml_tensor * x = ggml_scale(runner.ctx.ggml, input.tensor, 2.0f);
+    ggml_tensor * output = ggml_mul(runner.ctx.ggml, ggml_cont(runner.ctx.ggml, x), x);
+    ggml_cgraph * graph = ggml_new_graph_custom(runner.ggml, kTestGraphNodes, false);
+    ggml_build_forward_expand(graph, output);
+    const auto report = engine::runtime::optimize_graph(*graph, engine::runtime::GraphOptimizationBackend::Cpu, true);
+    require(report.identity_materializations_elided == 1, "graph optimizer should still fold an unaliased copy");
 }
 
 void test_relative_attention_fused_qkv_matches_split_and_cached_pos() {
@@ -532,6 +904,106 @@ void test_relative_attention_fused_qkv_matches_split_and_cached_pos() {
     write_relative_weights(cached_weights, cached_projected_pos);
     const auto cached_values = cached_runner.run_f32(cached_output);
     require_allclose(fused_values, cached_values, 1.0e-5f, "relative attention cached projected pos");
+}
+
+void test_legacy_relative_position_layout() {
+    CpuModuleRunner runner;
+    const auto shape = engine::core::TensorShape::from_dims({1, 2, 2});
+    auto input = runner.make_f32(shape), position = runner.make_f32(shape);
+    engine::modules::RelativeAttentionWeights w;
+    const auto matrix = engine::core::TensorShape::from_dims({2, 2});
+    w.attention.q_weight = runner.make_f32(matrix);
+    w.attention.k_weight = runner.make_f32(matrix);
+    w.attention.v_weight = runner.make_f32(matrix);
+    w.attention.out_weight = runner.make_f32(matrix);
+    w.pos_weight = runner.make_f32(matrix);
+    w.pos_bias_u = runner.make_f32(engine::core::TensorShape::from_dims({1, 2}));
+    w.pos_bias_v = runner.make_f32(engine::core::TensorShape::from_dims({1, 2}));
+    engine::modules::RelativeAttentionConfig config{2, 1, false};
+    bool rejected = false;
+    try { engine::modules::RelativeSelfAttentionModule(config).build(runner.ctx, input, position, w); }
+    catch (const std::runtime_error &) { rejected = true; }
+    require(rejected, "Default relative attention must retain its 2*T-1 position contract");
+    config.legacy_position_layout = true;
+    auto output = engine::modules::RelativeSelfAttentionModule(config).build(runner.ctx, input, position, w);
+    runner.allocate_tensors();
+    const std::vector<float> identity{1, 0, 0, 1};
+    for (const auto & value : {w.attention.q_weight, w.attention.k_weight, w.attention.v_weight, w.attention.out_weight, w.pos_weight})
+        engine::core::write_tensor_f32(value, identity);
+    engine::core::write_tensor_f32(w.pos_bias_u, {0, 0});
+    engine::core::write_tensor_f32(w.pos_bias_v, {0, 0});
+    engine::core::write_tensor_f32(input, {1, 2, 3, 4});
+    engine::core::write_tensor_f32(position, {0.2f, 0.4f, 0.6f, 0.8f});
+    // Independent two-row reference. QK^T=[[5,11],[11,25]]. The original
+    // ESPnet shift maps QP^T to [[2.2,0],[2.2,5]]. Q,K,V and output are identity.
+    const double p0 = 1.0 / (1.0 + std::exp((11.0 - 7.2) / std::sqrt(2.0)));
+    const double p1 = 1.0 / (1.0 + std::exp((30.0 - 13.2) / std::sqrt(2.0)));
+    require_allclose(runner.run_f32(output),
+        {float(3-2*p0), float(4-2*p0), float(3-2*p1), float(4-2*p1)}, 1e-6f,
+        "Legacy relative position independent reference");
+}
+
+void test_relative_conformer_ffn_activation_reference() {
+    using namespace engine;
+    for (const bool relu : {false, true}) {
+        CpuModuleRunner runner;
+        std::vector<std::pair<core::TensorValue, std::vector<float>>> tensors;
+        auto make = [&](core::TensorShape shape, std::vector<float> data) {
+            auto value = runner.make_f32(shape);
+            tensors.emplace_back(value, std::move(data));
+            return value;
+        };
+        const std::vector<float> input_values{-1.2f, 0.3f, 1.1f, 2.4f, 0.8f, -0.5f, 1.7f, -1.1f};
+        auto input = make(core::TensorShape::from_dims({1, 2, 4}), input_values);
+        auto position = make(core::TensorShape::from_dims({1, relu ? 2 : 3, 4}), std::vector<float>((relu ? 2 : 3) * 4, 0));
+        const auto matrix = core::TensorShape::from_dims({4, 4});
+        auto zero = make(matrix, std::vector<float>(16, 0));
+        auto identity = make(matrix, {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1});
+        auto projection = make(matrix, {0.5f,0,0,0, 0,1,0,0, 0,0,-0.5f,0, 0,0,0,1.5f});
+        auto scale = make(core::TensorShape::from_dims({4}), {1,1,1,1});
+        auto bias = make(core::TensorShape::from_dims({4}), {0,0,0,0});
+        modules::RelativeConformerBlockWeights w;
+        w.ffn1_norm = w.norm1 = w.conv.norm = w.norm2 = w.final_norm = {scale, bias};
+        w.ffn1_fc1 = w.ffn2_fc1 = {identity, std::nullopt};
+        w.ffn1_fc2 = w.ffn2_fc2 = {projection, std::nullopt};
+        w.self_attention.attention.q_weight = w.self_attention.attention.k_weight =
+            w.self_attention.attention.v_weight = w.self_attention.attention.out_weight = zero;
+        w.self_attention.pos_weight = zero;
+        w.self_attention.pos_bias_u = w.self_attention.pos_bias_v =
+            core::reshape_tensor(runner.ctx, bias, core::TensorShape::from_dims({1,4}));
+        w.conv.pointwise_in = {make(core::TensorShape::from_dims({8,4}), std::vector<float>(32, 0)), std::nullopt};
+        w.conv.depthwise = {make(core::TensorShape::from_dims({4,1,3}), std::vector<float>(12, 0)), std::nullopt};
+        w.conv.depthwise_norm = {scale, bias};
+        w.conv.pointwise_out = {zero, std::nullopt};
+        modules::ConformerBlockConfig config{4, 1, 4, 3};
+        config.use_bias = false;
+        config.legacy_position_layout = relu;
+        if (relu) config.ffn_activation = modules::FeedForwardActivation::Relu;
+        auto output = modules::RelativeConformerBlockModule(config).build(runner.ctx, input, position, w);
+        runner.allocate_tensors();
+        for (const auto & entry : tensors) core::write_tensor_f32(entry.first, entry.second);
+
+        // Scalar oracle: attention and convolution projections are zero, so the
+        // block is two normalized FFN residuals followed by final layer norm.
+        std::vector<float> expected;
+        const double diagonal[] = {0.5, 1, -0.5, 1.5};
+        for (size_t row = 0; row < 2; ++row) {
+            double x[4];
+            for (size_t c = 0; c < 4; ++c) x[c] = input_values[row * 4 + c];
+            for (int phase = 0; phase < 3; ++phase) {
+                double mean = 0, variance = 0;
+                for (double value : x) mean += value / 4;
+                for (double value : x) variance += (value - mean) * (value - mean) / 4;
+                for (size_t c = 0; c < 4; ++c) {
+                    const double n = (x[c] - mean) / std::sqrt(variance + 1e-5);
+                    if (phase == 2) expected.push_back(static_cast<float>(n));
+                    else x[c] += 0.5 * diagonal[c] * (relu ? std::max(0.0, n) : n / (1 + std::exp(-n)));
+                }
+            }
+        }
+        require_allclose(runner.run_f32(output), expected, 2e-6f,
+            relu ? "relative Conformer ReLU and T positions" : "relative Conformer default SiLU and 2T-1 positions");
+    }
 }
 
 void test_conformer_conv_pad_mask_ignores_dirty_padded_frames() {
@@ -841,6 +1313,43 @@ void test_glu_contiguous_gate_opt_in() {
     }
 }
 
+void test_conformer_position_reuse() {
+    std::vector<float> bias;
+    engine::modules::fill_asr_key_padding_bias(bias, 2, 1, -10000.f);
+    require_allclose(bias, {0, -10000, 0, -10000}, 0.f, "key-only padding");
+    engine::modules::fill_asr_key_padding_bias(bias, 2, 2, -10000.f);
+    require_allclose(bias, {0, 0, 0, 0}, 0.f, "clear key padding");
+    using namespace engine;
+    core::ExecutionContext execution({core::BackendType::Cpu, 0, engine::test::cpu_threads(4)});
+    core::BackendWeightStore store(execution.backend(), execution.backend_type(), "position projections", 1 << 20);
+    const auto shape = core::TensorShape::from_dims({2, 2});
+    const auto a = store.make_f32(shape, {1, 0, 0, 1});
+    const auto b = store.make_f32(shape, {2, 0, 0, 2});
+    store.upload();
+    modules::ConformerEncoderRuntime encoder(execution, {"conformer_test", 2u << 20, 128});
+    for (int64_t frames : {3, 17, 1, 3}) {
+        const auto table = modules::conformer_relative_positions(2, frames, 17);
+        require_allclose(modules::conformer_relative_positions(2, frames, 17,
+            modules::ConformerPositionMethod::Recurrent), table, 1e-6f, "position recurrence");
+        const auto left = encoder.project_positions(a, frames);
+        const auto right = encoder.project_positions(b, frames);
+        auto input = core::make_tensor(encoder.context(), GGML_TYPE_F32, left.shape);
+        ggml_set_input(input.tensor);
+        const auto sum = modules::AddModule().build(encoder.context(), left, right);
+        const auto output = modules::AddModule().build(encoder.context(), input, sum);
+        encoder.prepare(output);
+        encoder.initialize_positions(table);
+        for (float offset : {0.f, 2.f, 0.f}) {
+            std::vector<float> expected(table.size(), offset);
+            core::write_tensor_f32(input, expected);
+            for (size_t i = 0; i < table.size(); ++i) expected[i] += 3.f * table[i];
+            encoder.compute();
+            require_allclose(core::read_tensor_f32(output.tensor), expected, 1e-6f, "retained position projections");
+        }
+        encoder.reset();
+    }
+}
+
 void test_depthwise_subsampling_stage_masks() {
     using namespace engine;
     ModuleRunner runner;
@@ -859,6 +1368,8 @@ void test_depthwise_subsampling_stage_masks() {
     const modules::DepthwiseConvSubsamplingModule module({4, 1, 1, 1, 2, 0, true});
     auto masked = module.build(runner.ctx, input, weights, {first_mask, second_mask});
     auto unmasked = module.build(runner.ctx, input, weights);
+    const auto between = modules::DepthwiseConvSubsamplingModule({4, 1, 1, 1, 2, 0, true,
+        modules::SubsamplingMaskPlacement::BetweenStages, 1}).build(runner.ctx, input, weights, {first_mask});
     require(masked.shape.dims[1] == 2, "two-stage subsampling output length");
     bool rejected = false;
     try {
@@ -881,18 +1392,22 @@ void test_depthwise_subsampling_stage_masks() {
     core::write_tensor_i32(first_mask, {1, 1, 1, 0});
     core::write_tensor_i32(second_mask, {1, 0});
     require_allclose(runner.run_f32(masked), {41, 7}, 1e-6f, "subsampling tail mask");
+    require_allclose(runner.run_f32(between), {41}, 1e-6f, "subsampling trimmed output");
     require_allclose(runner.run_f32(unmasked), {41, 137}, 1e-6f, "subsampling unmasked");
     core::write_tensor_i32(first_mask, {1, 1, 0, 0});
     core::write_tensor_i32(second_mask, {1, 1});
     require_allclose(runner.run_f32(masked), {41, 29}, 1e-6f, "subsampling earlier stage mask");
 }
 
-class AffineTestSource final : public engine::assets::TensorSource {
+class BindingTestSource final : public engine::assets::TensorSource {
 public:
     std::unordered_map<std::string, std::vector<float>> values;
+    std::unordered_map<std::string, std::vector<int64_t>> shapes;
     const std::filesystem::path & source_path() const noexcept override { return path_; }
     bool has_tensor(std::string_view name) const noexcept override { return values.count(std::string(name)) != 0; }
     engine::assets::TensorMetadata require_metadata(std::string_view name) const override {
+        const auto it = shapes.find(std::string(name));
+        if (it != shapes.end()) return {it->first, "f32", it->second};
         return {std::string(name), "f32", {static_cast<int64_t>(values.at(std::string(name)).size())}};
     }
     std::vector<engine::assets::TensorMetadata> tensors() const override {
@@ -922,11 +1437,158 @@ private:
     std::filesystem::path path_{"affine-test"};
 };
 
+void test_mixed_storage_binding() {
+    using namespace engine;
+    using T = assets::TensorStorageType;
+    ModuleRunner runner;
+    core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "mixed-binding", 1024 * 1024);
+    BindingTestSource source;
+    source.values = {{"proj.weight", {1, 2}}, {"proj.bias", {1.0001f}}};
+    source.shapes["proj.weight"] = {1, 2};
+    const auto proj = modules::binding::linear_from_source(store, source, "proj", T::F16, T::F32, {2, 1, true});
+    for (const std::string suffix : {"_l0", "_l0_reverse"}) {
+        source.values["r.weight_ih" + suffix] = std::vector<float>(8, 1);
+        source.shapes["r.weight_ih" + suffix] = {4, 2};
+        source.values["r.weight_hh" + suffix] = std::vector<float>(4, 2);
+        source.shapes["r.weight_hh" + suffix] = {4, 1};
+        // Rounding each term to F16 first would erase the residual.
+        source.values["r.bias_ih" + suffix] = {1.000244140625f, 2, 3, 4};
+        source.values["r.bias_hh" + suffix] = {-1, 0, 0, suffix == "_l0" ? 1.f : -1.f};
+    }
+    const auto lstm = modules::binding::bidirectional_lstm_with_combined_bias_from_source(
+        store, source, "r", 2, 1, T::F32, T::F16);
+    store.upload();
+    require(proj.weight.type == GGML_TYPE_F16 && proj.bias->type == GGML_TYPE_F32 &&
+            core::read_tensor_float(proj.bias->tensor).at(0) == 1.0001f, "independent linear bias storage");
+    require(lstm.cells.forward.weight_ih.type == GGML_TYPE_F32 && lstm.forward_bias.type == GGML_TYPE_F16,
+            "independent LSTM bias storage");
+    require(core::read_tensor_float(lstm.forward_bias.tensor) == std::vector<float>{0.000244140625f, 2, 3, 5},
+            "forward bias sum before conversion");
+    require(core::read_tensor_float(lstm.reverse_bias.tensor) == std::vector<float>{0.000244140625f, 2, 3, 3},
+            "reverse bias sum before conversion");
+}
+
+void test_weight_norm_binding() {
+    using namespace engine;
+    namespace binding = modules::binding;
+    ModuleRunner runner;
+    core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "weight-norm", 1024 * 1024);
+    BindingTestSource source;
+    source.values = {{"conv.weight_v", {0.1f, 0.6f}}, {"conv.weight_g", {1}}};
+    source.shapes = {{"conv.weight_v", {1, 1, 2}}, {"conv.weight_g", {1, 1, 1}}};
+    constexpr auto type = assets::TensorStorageType::F32;
+    constexpr binding::WeightNormOptions strict{binding::WeightNormScale::Double, 0, true, true};
+    constexpr binding::WeightNormOptions clamped{binding::WeightNormScale::FloatSquaredNorm, 1e-24, false, true, /*fold_in_place=*/true};
+    const auto additive = binding::fold_conv1d_weight_norm_from_source(source, "conv", 1, 1, 2, 0.63f);
+    require(additive == std::vector<float>{0.1f, 0.6f}, "additive epsilon must not clamp the squared norm");
+    const auto normal = binding::weight_norm_conv1d_from_source(store, source, "conv", type, 1, 1, 2, false);
+    const auto precise = binding::weight_norm_conv1d_from_source(store, source, "conv", type, 1, 1, 2, false, strict);
+    const auto rounded = binding::conv_transpose1d_from_source_resolving_weight_norm(
+        store, source, "conv", type, 1, 1, 2, false, clamped);
+    source.values["conv.weight_v"] = {0, 0};
+    const auto zero = binding::weight_norm_conv1d_from_source(store, source, "conv", type, 1, 1, 2, false, clamped);
+    for (const auto & reason : {"zero norm", "g shape mismatch"}) {
+        bool rejected = false;
+        try {
+            binding::weight_norm_conv1d_from_source(store, source, "conv", type, 1, 1, 2, false, strict);
+        } catch (const std::runtime_error & error) {
+            rejected = std::string(error.what()).find(reason) != std::string::npos;
+        }
+        require(rejected, reason);
+        source.shapes["conv.weight_g"] = {1};
+    }
+    store.upload();
+    // The first coefficient distinguishes all three rounding points by one ULP.
+    std::vector<float> values;
+    core::read_tensor_f32_into(normal.weight.tensor, values);
+    require(values.at(0) == 0.16439899802207947f, "default weight norm rounding");
+    core::read_tensor_f32_into(precise.weight.tensor, values);
+    require(values.at(0) == 0.16439898312091827f, "double scale rounding");
+    core::read_tensor_f32_into(rounded.weight.tensor, values);
+    require(values.at(0) == 0.16439896821975708f, "float squared norm rounding");
+    core::read_tensor_f32_into(zero.weight.tensor, values);
+    require_allclose(values, {0, 0}, 0, "clamped zero norm");
+}
+
+void test_projection_binding() {
+    using namespace engine;
+    ModuleRunner runner;
+    core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "projection", 1024 * 1024);
+    BindingTestSource source;
+    source.values = {{"q.weight", {1, 2, 3, 4, 5, 6}}, {"q.bias", {7, 8, 9}},
+                     {"k.weight", {10, 11}}, {"k.bias", {12}}, {"v.weight", {13, 14}}, {"v.bias", {15}},
+                     {"out.weight", {16, 17, 18, 19, 20, 21}}};
+    source.shapes = {{"q.weight", {3, 2}}, {"k.weight", {1, 2}}, {"v.weight", {1, 2}}, {"out.weight", {2, 3}}};
+    const auto attn = modules::binding::attention_from_source(
+        store, source, "q", "k", "v", "out", assets::TensorStorageType::F32, 2, 3, 1, true, false);
+    const auto ff = modules::binding::feed_forward_from_source(
+        store, source, "q", "out", assets::TensorStorageType::F32, 2, 3, false);
+    store.upload();
+    require(!attn.out_bias && !attn.qkv_weight && !ff.fc1_bias && !ff.fc2_bias, "unexpected projection bias or packed QKV");
+    std::vector<float> values;
+    core::read_tensor_f32_into(attn.q_bias.value().tensor, values);
+    require_allclose(values, {7, 8, 9}, 0, "query bias");
+    core::read_tensor_f32_into(attn.k_weight.tensor, values);
+    require_allclose(values, {10, 11}, 0, "key weight");
+    core::read_tensor_f32_into(attn.v_weight.tensor, values);
+    require_allclose(values, {13, 14}, 0, "value weight");
+    core::read_tensor_f32_into(ff.fc2_weight.tensor, values);
+    require_allclose(values, {16, 17, 18, 19, 20, 21}, 0, "FFN output weight");
+}
+
+void test_packed_gated_and_gru_bindings() {
+    using namespace engine;
+    namespace binding = modules::binding;
+    constexpr auto f32 = assets::TensorStorageType::F32;
+    ModuleRunner runner;
+    core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "binding", 1024 * 1024);
+    BindingTestSource source;
+    source.values = {
+        {"a.qkv.weight", {1, 2, 3}}, {"a.qkv.bias", {4, 5, 6}}, {"a.proj.weight", {7}}, {"a.proj.bias", {8}},
+        {"b.in_proj_weight", {9, 10, 11}}, {"b.out_proj.weight", {12}},
+        {"m.gate_proj.weight", {13, 14}}, {"m.up_proj.weight", {15, 16}}, {"m.down_proj.weight", {17, 18}},
+        {"g.weight_ih_l1", {19, 20, 21, 22, 23, 24}}, {"g.bias_ih_l1", {25, 26, 27}},
+        {"g.weight_hh_l1", {28, 29, 30}}, {"g.bias_hh_l1", {31, 32, 33}},
+    };
+    source.shapes = {
+        {"a.qkv.weight", {3, 1}}, {"a.proj.weight", {1, 1}}, {"b.in_proj_weight", {3, 1}},
+        {"b.out_proj.weight", {1, 1}}, {"m.gate_proj.weight", {2, 1}}, {"m.up_proj.weight", {2, 1}},
+        {"m.down_proj.weight", {1, 2}}, {"g.weight_ih_l1", {3, 2}}, {"g.weight_hh_l1", {3, 1}},
+    };
+    const auto a = binding::packed_attention_from_source(
+        store, source, "a", binding::PackedAttentionNames::QkvProj, f32, 1, true);
+    const auto b = binding::packed_attention_from_source(
+        store, source, "b", binding::PackedAttentionNames::InProjOutProj, f32, 1, false);
+    const auto mlp = binding::gated_feed_forward_from_source(store, source, "m", f32, 1, 2, false);
+    const auto gru = binding::gru_cell_from_source(store, source, "g", 1, 2, 1);
+    store.upload();
+    const auto check = [](const core::TensorValue & value, const std::vector<float> & expected) {
+        std::vector<float> actual;
+        core::read_tensor_f32_into(value.tensor, actual);
+        require_allclose(actual, expected, 0, "bound projection values");
+    };
+    check(a.qkv_weight.value(), {1, 2, 3});
+    check(a.qkv_bias.value(), {4, 5, 6});
+    check(a.out_weight, {7});
+    check(a.out_bias.value(), {8});
+    require(!b.qkv_bias && !b.out_bias, "unexpected packed projection biases");
+    check(b.qkv_weight.value(), {9, 10, 11});
+    check(b.out_weight, {12});
+    check(mlp.gate_proj.weight, {13, 14});
+    check(mlp.up_proj.weight, {15, 16});
+    check(mlp.down_proj.weight, {17, 18});
+    require(gru.input_size == 2 && gru.hidden_size == 1, "wrong GRU dimensions");
+    check(gru.input.weight, {19, 20, 21, 22, 23, 24});
+    check(gru.input.bias.value(), {25, 26, 27});
+    check(gru.recurrent.weight, {28, 29, 30});
+    check(gru.recurrent.bias.value(), {31, 32, 33});
+}
+
 void test_batch_norm_eval_binding() {
     using namespace engine;
     ModuleRunner runner;
     core::BackendWeightStore store(runner.backend, core::BackendType::Cpu, "affine-test", 1024 * 1024);
-    AffineTestSource source;
+    BindingTestSource source;
     source.values = {{"bn.weight", {2, -3}}, {"bn.bias", {1, 2}},
         {"bn.running_mean", {4, -2}}, {"bn.running_var", {3, 8}}};
     auto weights = modules::binding::batch_norm_eval_from_source(store, source, "bn", 2, 1.0f);
@@ -936,6 +1598,56 @@ void test_batch_norm_eval_binding() {
     core::read_tensor_f32_into(weights.bias.tensor, bias);
     require_allclose(scale, {1, -1}, 1e-6f, "batch norm eval scale");
     require_allclose(bias, {-3, 0}, 1e-6f, "batch norm eval bias");
+}
+
+void test_timestep_embedding_norm_opt_in() {
+    using namespace engine;
+    ModuleRunner runner;
+    auto timestep = runner.make_f32(core::TensorShape::from_dims({1, 1}));
+    auto freqs = runner.make_f32(core::TensorShape::from_dims({2}));
+    auto identity = runner.make_f32(core::TensorShape::from_dims({4, 4}));
+    auto zeros = runner.make_f32(core::TensorShape::from_dims({4}));
+    auto alpha = runner.make_f32(core::TensorShape::from_dims({4}));
+    modules::TimestepEmbeddingWeights weights{freqs, {identity, zeros}, {identity, zeros}, alpha};
+    modules::TimestepEmbeddingConfig config{4, 4, 1e-5f};
+    require(config.norm == modules::TimestepEmbeddingNorm::VarianceRms, "default norm remains the variance RMS");
+    auto legacy = modules::TimestepEmbeddingModule(config).build(runner.ctx, timestep, weights);
+    config.norm = modules::TimestepEmbeddingNorm::Rms;
+    auto rms = modules::TimestepEmbeddingModule(config).build(runner.ctx, timestep, weights);
+    config.norm = modules::TimestepEmbeddingNorm::None;
+    auto plain = modules::TimestepEmbeddingModule(config).build(runner.ctx, timestep, weights);
+    config.order = modules::TimestepEmbeddingOrder::SinCos;
+    auto sine_first = modules::TimestepEmbeddingModule(config).build(runner.ctx, timestep, weights);
+    runner.allocate_tensors();
+    const float t = 0.7f;
+    const std::vector<float> freq_values{1.0f, 0.25f};
+    const std::vector<float> alpha_values{1.0f, 2.0f, 0.5f, -1.0f};
+    core::write_tensor_f32(timestep, {t});
+    core::write_tensor_f32(freqs, freq_values);
+    core::write_tensor_f32(identity, {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1});
+    core::write_tensor_f32(zeros, {0, 0, 0, 0});
+    core::write_tensor_f32(alpha, alpha_values);
+    std::vector<float> x;
+    for (float f : freq_values) x.push_back(std::cos(t * f));
+    for (float f : freq_values) x.push_back(std::sin(t * f));
+    for (float & v : x) v = v / (1.0f + std::exp(-v));
+    float mean = 0.0f, mean_square = 0.0f;
+    for (float v : x) {
+        mean += v / 4.0f;
+        mean_square += v * v / 4.0f;
+    }
+    float variance = 0.0f;
+    for (float v : x) variance += (v - mean) * (v - mean) / 3.0f;
+    std::vector<float> expected_legacy, expected_rms;
+    for (size_t i = 0; i < x.size(); ++i) {
+        expected_legacy.push_back(x[i] * alpha_values[i] / std::sqrt(variance + 1e-5f));
+        expected_rms.push_back(x[i] * alpha_values[i] / std::sqrt(mean_square + 1e-5f));
+    }
+    require_allclose(runner.run_f32(plain), x, 1e-6f, "unnormalized time embedding");
+    require_allclose(runner.run_f32(sine_first), {x[2], x[3], x[0], x[1]}, 1e-6f,
+        "opt-in sine-first time embedding");
+    require_allclose(runner.run_f32(legacy), expected_legacy, 1e-4f, "legacy variance RMS time embedding");
+    require_allclose(runner.run_f32(rms), expected_rms, 1e-5f, "opt-in plain RMS time embedding");
 }
 
 void test_feed_forward_activation_opt_in() {
@@ -957,6 +1669,56 @@ void test_feed_forward_activation_opt_in() {
     for (float v : data) expected.push_back(0.5f * v * (1.0f + std::erf(v / std::sqrt(2.0f))));
     require_allclose(runner.run_f32(legacy), expected, 1e-6f, "legacy GELU");
     require_allclose(runner.run_f32(relu), {0,0,1,2}, 1e-6f, "opt-in ReLU");
+}
+
+void test_feed_forward_precision_and_packing() {
+    using namespace engine;
+    using core::TensorShape;
+    {
+        ModuleRunner runner;
+        const auto input = runner.make_f32(TensorShape::from_dims({2, 4}));
+        const auto identity = runner.make_f32(TensorShape::from_dims({4, 4}));
+        modules::FeedForwardConfig config{4, 4, false, modules::GeluApproximation::Tanh};
+        require(config.precision_policy == modules::FeedForwardPrecisionPolicy::Native, "default FFN precision remains native");
+        config.precision_policy = modules::FeedForwardPrecisionPolicy::Bf16Autocast;
+        const auto output = modules::FeedForwardModule(config).build(runner.ctx, input,
+            {identity, std::nullopt, identity, std::nullopt});
+        runner.allocate_tensors();
+        const std::vector<float> values{-.731f, .239f, 1.417f, -2.137f, .617f, -.331f, 2.117f, -1.217f};
+        core::write_tensor_f32(input, values);
+        core::write_tensor_f32(identity, {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1});
+        auto expected = values;
+        core::round_f32_to_bf16_in_place(expected);
+        for (auto & x : expected) x = .5f * x * (1.f + std::tanh(.7978845608028654f * x * (1.f + .044715f * x * x)));
+        core::round_f32_to_bf16_in_place(expected);
+        require_allclose(runner.run_f32(output), expected, 1e-5f, "autocast FFN rounding boundaries");
+    }
+    for (const bool bias : {false, true}) {
+        ModuleRunner runner;
+        const auto input = runner.make_f32(TensorShape::from_dims({2, 3, 4}));
+        const auto up = runner.make_f32(TensorShape::from_dims({6, 4}));
+        const auto gate = runner.make_f32(TensorShape::from_dims({6, 4}));
+        const auto down = runner.make_f32(TensorShape::from_dims({4, 6}));
+        const auto up_bias = runner.make_f32(TensorShape::from_dims({6}));
+        const auto gate_bias = runner.make_f32(TensorShape::from_dims({6}));
+        const auto down_bias = runner.make_f32(TensorShape::from_dims({4}));
+        const auto packed = modules::ConcatModule({0}).build(runner.ctx, up, gate);
+        const auto packed_bias = modules::ConcatModule({0}).build(runner.ctx, up_bias, gate_bias);
+        modules::GatedFeedForwardConfig config{4, 6, bias, modules::GatedFeedForwardActivation::Silu};
+        const modules::GatedFeedForwardWeights separate{{gate, gate_bias}, {up, up_bias}, {down, down_bias}};
+        const auto reference = modules::GatedFeedForwardModule(config).build(runner.ctx, input, separate);
+        const auto output = modules::GatedFeedForwardModule(config).build(runner.ctx, input,
+            {{}, {}, {down, down_bias}, {packed, packed_bias}});
+        runner.allocate_tensors();
+        core::write_tensor_f32(input, make_patterned_f32(24, .27f, .6f));
+        core::write_tensor_f32(up, make_patterned_f32(24, .4f, .3f));
+        core::write_tensor_f32(gate, make_patterned_f32(24, -.7f, .5f));
+        core::write_tensor_f32(down, make_patterned_f32(24, .1f, .4f));
+        core::write_tensor_f32(up_bias, make_patterned_f32(6, .2f, .3f));
+        core::write_tensor_f32(gate_bias, make_patterned_f32(6, -.3f, .4f));
+        core::write_tensor_f32(down_bias, make_patterned_f32(4, .6f, .2f));
+        require_allclose(runner.run_f32(output), runner.run_f32(reference), 1e-6f, "packed up/gate matches separate FFN");
+    }
 }
 
 void test_cached_decoder_block_matches_composition(bool flash_cross) {
@@ -1138,6 +1900,34 @@ void test_convnext_default_matches_composition() {
     require_allclose(runner.run_f32(actual), runner.run_f32(expected), 0, "ConvNeXt default composition");
 }
 
+void test_gelu_approx_erf_tracks_exact_erf() {
+    using namespace engine;
+    // The lane count leaves a scalar tail on both the AVX2 and AVX-512 paths.
+    std::vector<float> values = {0.0f, -0.0f, 1.0e-40f, -1.0e-40f, 1.0e-6f, -1.0e-6f,
+        1.3119779f, 1.3119781f, -1.3119779f, -1.3119781f, 5.0f, -5.0f, 9.0f, -9.0f, 150.0f, -150.0f};
+    for (int i = -4000; i <= 4000; ++i) values.push_back(static_cast<float>(i) * 0.002f + 0.00037f);
+    values.resize(values.size() / 16 * 16 + 5, 0.75f);
+    CpuModuleRunner runner;
+    const auto input = runner.make_f32(core::TensorShape::from_dims({static_cast<int64_t>(values.size())}));
+    const auto approx = modules::GeluModule({modules::GeluApproximation::ApproxErf}).build(runner.ctx, input);
+    const auto exact = modules::GeluModule({modules::GeluApproximation::ExactErf}).build(runner.ctx, input);
+    runner.allocate_tensors();
+    core::write_tensor_f32(input, values);
+    const auto actual = runner.run_f32(approx);
+    const auto expected = runner.run_f32(exact);
+    for (size_t i = 0; i < values.size(); ++i) {
+        const float reference = 0.5f * values[i] * (1.0f + std::erf(values[i] * 0.70710678f));
+        if (expected[i] != reference) {
+            throw std::runtime_error("exact GELU erf changed at x=" + std::to_string(values[i]));
+        }
+        const float diff = std::fabs(actual[i] - expected[i]);
+        if (!(diff <= 1.0e-6f * std::max(1.0f, std::fabs(values[i])))) {
+            throw std::runtime_error("approximate GELU erf at x=" + std::to_string(values[i]) +
+                " differs from exact by " + std::to_string(diff));
+        }
+    }
+}
+
 void test_prelu_broadcasting() {
     using namespace engine;
     for (size_t axis = 0; axis < 3; ++axis) {
@@ -1165,30 +1955,183 @@ void test_prelu_broadcasting() {
     }
 }
 
+void test_interpolate_align_corners() {
+    using namespace engine;
+    CpuModuleRunner runner;
+    const auto input=runner.make_f32(core::TensorShape::from_dims({1,1,3}));
+    const auto legacy=modules::Interpolate1dModule({5,modules::Interpolate1dMode::Linear}).build(runner.ctx,input);
+    const auto aligned=modules::Interpolate1dModule({5,modules::Interpolate1dMode::Linear,true}).build(runner.ctx,input);
+    const auto single=modules::Interpolate1dModule({1,modules::Interpolate1dMode::Linear,true}).build(runner.ctx,input);
+    runner.allocate_tensors();
+    core::write_tensor_f32(input,{0,1,4});
+    require_allclose(runner.run_f32(legacy),{0,.4F,1,2.8F,4},1.e-6F,"interpolation unchanged default");
+    require_allclose(runner.run_f32(aligned),{0,.5F,1,2.5F,4},1.e-6F,"interpolation aligned corners");
+    require_allclose(runner.run_f32(single),{0},1.e-6F,"interpolation aligned singleton");
+}
+
+void test_batched_rope_matches_independent_rows() {
+    using namespace engine;
+    for (const int64_t batch : {1, 2, 5}) {
+        for (const int64_t steps : {1, 3}) {
+            for (const int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+                for (const bool half : {false, true}) {
+                    for (const bool use_factors : {false, true}) {
+                        CpuModuleRunner runner;
+                        const auto shape = core::TensorShape::from_dims({batch, steps, 3, 8});
+                        const auto source = runner.make_f32(shape);
+                        const auto input = half ? core::wrap_tensor(ggml_cast(runner.ggml, source.tensor, GGML_TYPE_F16),
+                            shape, GGML_TYPE_F16) : source;
+                        const auto positions = runner.make_i32(core::TensorShape::from_dims({batch, steps}));
+                        const auto factors = runner.make_f32(core::TensorShape::from_dims({4}));
+                        const modules::RoPEModule rope({8, mode, 10000.0F});
+                        const auto actual = rope.build_batched(runner.ctx, input, positions, use_factors ? &factors : nullptr);
+                        std::vector<core::TensorValue> independent;
+                        for (int64_t row = 0; row < batch; ++row) {
+                            const auto x = modules::SliceModule({0, row, 1}).build(runner.ctx, input);
+                            auto p = modules::SliceModule({0, row, 1}).build(runner.ctx, positions);
+                            p = core::reshape_tensor(runner.ctx, p, core::TensorShape::from_dims({steps}));
+                            independent.push_back(rope.build(runner.ctx, x, p, use_factors ? &factors : nullptr));
+                        }
+                        auto expected = independent.front();
+                        for (size_t row = 1; row < independent.size(); ++row)
+                            expected = modules::ConcatModule({0}).build(runner.ctx, expected, independent[row]);
+                        const auto actual_f32 = core::wrap_tensor(ggml_cast(runner.ggml, actual.tensor, GGML_TYPE_F32), shape, GGML_TYPE_F32);
+                        const auto expected_f32 = core::wrap_tensor(ggml_cast(runner.ggml, expected.tensor, GGML_TYPE_F32), shape, GGML_TYPE_F32);
+                        runner.allocate_tensors();
+                        core::write_tensor_f32(source, make_patterned_f32(shape.num_elements(), 0.3F, 0.8F));
+                        core::write_tensor_f32(factors, {1.0F, 1.5F, 2.0F, 0.5F});
+                        for (int round = 0; round < 2; ++round) {
+                            std::vector<int32_t> ids(batch * steps);
+                            for (int64_t row = 0; row < batch; ++row)
+                                for (int64_t t = 0; t < steps; ++t) ids[row * steps + t] = row * 137 + t * 3 + round * 4096;
+                            core::write_tensor_i32(positions, ids);
+                            require_allclose(runner.run_f32(actual_f32), runner.run_f32(expected_f32), 0.0F, "Independent batched RoPE");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_selu_reference(engine::core::BackendType backend) {
+    using namespace engine;
+    core::ExecutionContext execution({backend, 0, engine::test::cpu_threads(8)});
+    core::PreparedGraph graph(execution, {"selu_test", 2u << 20, 128, 0});
+    auto & ctx = graph.build_context();
+    const auto input = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({8,512}));
+    ggml_set_input(input.tensor);
+    const auto strided = modules::SliceModule({1,1,510}).build(ctx,input);
+    const auto output = modules::SeluModule().build(ctx,input);
+    const auto sliced_output = modules::SeluModule().build(ctx,strided);
+    ggml_set_output(output.tensor);
+    ggml_set_output(sliced_output.tensor);
+    ggml_build_forward_expand(graph.graph(),output.tensor);
+    ggml_build_forward_expand(graph.graph(),sliced_output.tensor);
+    bool has_elu = false, has_expm1 = false;
+    for (int i = 0; i < ggml_graph_n_nodes(graph.graph()); ++i) {
+        const auto * node = ggml_graph_node(graph.graph(),i);
+        if (node->op != GGML_OP_UNARY) continue;
+        has_elu |= ggml_get_unary_op(node) == GGML_UNARY_OP_ELU;
+        has_expm1 |= ggml_get_unary_op(node) == GGML_UNARY_OP_EXPM1;
+    }
+    const bool vulkan = backend == core::BackendType::Vulkan;
+    require(has_elu == vulkan && has_expm1 != vulkan, "SELU backend lowering");
+    graph.allocate();
+    double max_error = 0;
+    for (int round = 0; round < 3; ++round) {
+        std::vector<float> values(8 * 512), expected(values.size()), sliced_expected;
+        const std::vector<float> boundary{-1000,-80,-1,-0.01F,-1e-4F,-1e-6F,-1e-8F,-1e-12F,
+                                        -0.0F,0.0F,1e-12F,1e-8F,1e-6F,0.01F,80,1000};
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = 0.125F * static_cast<float>(static_cast<int>((i + round * 37) % 257) - 128);
+            if (i < boundary.size()) values[i] = boundary[i];
+            // Independent scalar SELU oracle; match the existing F32 constants
+            // and multiplication boundaries, not a second GGML graph.
+            constexpr float alpha = 1.6732632423543772848170429916717F;
+            constexpr float scale = 1.0507009873554804934193349852946F;
+            expected[i] = scale * (values[i] > 0 ? values[i]
+                : alpha * static_cast<float>(std::expm1(static_cast<double>(values[i]))));
+            if (i % 512 > 0 && i % 512 < 511) sliced_expected.push_back(expected[i]);
+        }
+        core::write_tensor_f32(input,values);
+        graph.compute();
+        const auto actual = core::read_tensor_f32(output.tensor);
+        require_allclose(actual,expected,1e-6F,"SELU scalar reference");
+        require_allclose(core::read_tensor_f32(sliced_output.tensor),sliced_expected,1e-6F,"SELU strided scalar reference");
+        for (size_t i = 0; i < actual.size(); ++i)
+            max_error = std::max(max_error,std::abs(static_cast<double>(actual[i]) - expected[i]));
+    }
+    debug::timing_log_scalar("validation.selu.max_abs_error",max_error);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    const auto started = std::chrono::steady_clock::now();
     try {
+        std::optional<engine::core::BackendType> selu_backend;
+        for (int i = 1; i < argc; i += 2) {
+            if (i + 1 == argc) throw std::runtime_error("Missing test option value");
+            const std::string flag = argv[i], value = argv[i + 1];
+            if (flag == "--log") engine::debug::configure_logging({true,value});
+            else if (flag == "--selu-backend") {
+                if (value == "cpu") selu_backend = engine::core::BackendType::Cpu;
+                else if (value == "cuda") selu_backend = engine::core::BackendType::Cuda;
+                else if (value == "vulkan") selu_backend = engine::core::BackendType::Vulkan;
+                else throw std::runtime_error("Unsupported SELU test backend: " + value);
+            } else throw std::runtime_error("Usage: encoder_module_test [--log FILE] [--selu-backend cpu|cuda|vulkan]");
+        }
+        test_selu_reference(selu_backend.value_or(engine::core::BackendType::Cpu));
+        if (selu_backend) {
+            engine::debug::timing_log_scalar("session.wall_ms",engine::debug::elapsed_ms(started));
+            std::cout << "SELU reference and backend lowering: passed\n";
+            return 0;
+        }
+        test_batched_linear_projection();
+        test_factorized_linear_projection();
+        test_factorized_linear_cuda_f16_graph();
+        test_linear_vulkan_q4_0_f32_lowering_opt_in();
+        test_vulkan_q4_0_f32_tile_configurations();
+        test_batched_rope_matches_independent_rows();
+        test_cuda_f16_lowerings_default_off();
+        test_mul_optional_broadcasting();
+        test_mul_preserved_views();
         test_weighted_statistics_and_scale_bias();
         test_convnext_default_matches_composition();
+        test_gelu_approx_erf_tracks_exact_erf();
         test_prelu_broadcasting();
+        test_interpolate_align_corners();
         test_glu_contiguous_gate_opt_in();
+        test_conformer_position_reuse();
         test_depthwise_subsampling_stage_masks();
+        test_mixed_storage_binding();
+        test_weight_norm_binding();
+        test_projection_binding();
+        test_packed_gated_and_gru_bindings();
         test_batch_norm_eval_binding();
         test_feed_forward_activation_opt_in();
+        test_feed_forward_precision_and_packing();
+        test_timestep_embedding_norm_opt_in();
         test_cached_decoder_block_matches_composition(false);
         test_cached_decoder_block_matches_composition(true);
         test_cached_cross_flash_masks();
         test_graph_optimizer_elides_metadata_nodes_without_changing_output();
         test_graph_optimizer_two_sided_broadcast_binary_matches_repeat();
         test_graph_optimizer_unary_broadcast_scale_matches_repeat();
+        test_graph_optimizer_keeps_view_lifetimes();
+        test_graph_optimizer_keeps_copies_that_back_views();
         test_relative_attention_fused_qkv_matches_split_and_cached_pos();
+        test_legacy_relative_position_layout();
         test_relative_attention_specialized_flash_matches_reference_on_realistic_shapes();
+        test_relative_conformer_ffn_activation_reference();
         test_conformer_conv_pad_mask_ignores_dirty_padded_frames();
         std::cout << "encoder_module_test: ok\n";
+        engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(started));
         return 0;
     } catch (const std::exception & ex) {
         std::cerr << "encoder_module_test: failed: " << ex.what() << "\n";
+        engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(started));
         return 1;
     }
 }

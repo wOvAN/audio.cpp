@@ -1,7 +1,12 @@
 #include "engine/community_models/fish_drama3/prompt.h"
+#include "engine/framework/text/codepoints.h"
 
 #include "engine/framework/runtime/errors.h"
+#include "engine/framework/debug/trace.h"
 
+#include <utf8proc.h>
+
+#include <algorithm>
 #include <array>
 #include <regex>
 #include <stdexcept>
@@ -15,18 +20,11 @@ const std::regex speaker_pattern(R"(<\|speaker:([0-9]+)\|>)");
 size_t leading_space_bytes(const std::string & text) {
     size_t offset = 0;
     while (offset < text.size()) {
-        const auto first = static_cast<unsigned char>(text[offset]);
-        uint32_t code = first;
-        size_t width = 1;
-        if ((first & 0xe0) == 0xc0) { code = first & 0x1f; width = 2; }
-        else if ((first & 0xf0) == 0xe0) { code = first & 0x0f; width = 3; }
-        else if ((first & 0xf8) == 0xf0) { code = first & 7; width = 4; }
-        if (offset + width > text.size()) break;
-        for (size_t part = 1; part < width; ++part) code = (code << 6) | (static_cast<unsigned char>(text[offset + part]) & 0x3f);
-        const bool whitespace = (code >= 9 && code <= 13) || code == 0x20 || code == 0x85 || code == 0xa0 ||
-            code == 0x1680 || (code >= 0x2000 && code <= 0x200a) || code == 0x2028 || code == 0x2029 ||
-            code == 0x202f || code == 0x205f || code == 0x3000;
-        if (!whitespace) break;
+        utf8proc_int32_t cp;
+        const auto width = utf8proc_iterate(
+            reinterpret_cast<const utf8proc_uint8_t *>(text.data() + offset), text.size() - offset, &cp);
+        if (width < 0) throw runtime::InvalidRequestError("Drama3: invalid UTF-8 in prompt");
+        if (!text::is_unicode_whitespace(cp)) break;
         offset += width;
     }
     return offset;
@@ -44,6 +42,16 @@ std::string tagged(const std::string & text, bool reference) {
 }
 
 }  // namespace
+
+std::string drama3_chunk_text(const std::string & text, std::string & active_speaker) {
+    const auto leading = leading_space_bytes(text);
+    if (leading == text.size()) return text;
+    std::sregex_iterator tag(text.begin(), text.end(), speaker_pattern), end;
+    const bool explicit_speaker = tag != end && static_cast<size_t>(tag->position()) == leading;
+    auto result = explicit_speaker || active_speaker.empty() ? text : active_speaker + " " + text;
+    for (; tag != end; ++tag) active_speaker = tag->str();
+    return result;
+}
 
 void validate_drama3_text(const std::string & text, const char * location) {
     if (leading_space_bytes(text) == text.size()) throw runtime::InvalidRequestError(std::string(location) + ": text is empty");
@@ -75,7 +83,8 @@ void validate_drama3_codes(const codecs::FishDacCodes & codes, int64_t size) {
 
 std::vector<Drama3Frame> build_drama3_prompt(const Drama3Assets & assets,
     const Drama3TextTokenizer & tokenizer, const std::string & text,
-    const std::vector<Drama3Take> & references, const std::vector<Drama3Take> & history) {
+    const std::vector<Drama3Take> & references, const std::vector<Drama3Take> & history,
+    const std::vector<Drama3Take> & generated_history, size_t max_rows, size_t * reference_end) {
     std::vector<Drama3Frame> frames;
     const auto append_text = [&](const std::string & segment) {
         for (const auto token : tokenizer.encode(segment)) {
@@ -101,6 +110,7 @@ std::vector<Drama3Frame> build_drama3_prompt(const Drama3Assets & assets,
         append_codes(references[index].codes);
     }
     append_text("<|im_end|>\n");
+    if (reference_end) *reference_end = frames.size();
     const auto user_turn = [&](const std::string & value) {
         validate_drama3_text(value, "input");
         append_text("<|im_start|>user\n");
@@ -108,12 +118,32 @@ std::vector<Drama3Frame> build_drama3_prompt(const Drama3Assets & assets,
         append_text("<|im_end|>\n");
         append_text("<|im_start|>assistant\n<|voice|>");
     };
-    for (const auto & take : history) {
+    const auto append_take = [&](const Drama3Take & take) {
         user_turn(take.text);
         append_codes(take.codes);
         append_text("<|im_end|>\n");
-    }
+    };
+    for (const auto & take : history) append_take(take);
+    const auto first_begin = frames.size();
+    if (!generated_history.empty()) append_take(generated_history.front());
+    const auto latest_begin = frames.size();
+    if (generated_history.size() > 1) append_take(generated_history.back());
+    auto input_begin = frames.size();
     user_turn(text);
+    size_t retained = std::min<size_t>(generated_history.size(), 2);
+    if (frames.size() > max_rows && generated_history.size() > 1) {
+        frames.erase(frames.begin() + latest_begin, frames.begin() + input_begin);
+        input_begin = latest_begin;
+        --retained;
+    }
+    if (frames.size() > max_rows && !generated_history.empty()) {
+        frames.erase(frames.begin() + first_begin, frames.begin() + input_begin);
+        retained = 0;
+    }
+    if (frames.size() > max_rows) {
+        throw runtime::CapacityError("Drama 3 required prompt leaves no room to generate within fish_drama3.context_length");
+    }
+    debug::trace_log_scalar("drama3.history.generated_turns", retained);
     return frames;
 }
 

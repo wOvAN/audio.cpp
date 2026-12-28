@@ -9,6 +9,7 @@
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/execution_context.h"
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/text/chunking.h"
 
@@ -634,31 +635,31 @@ Vevo2Session::Vevo2Session(
     : RuntimeSessionBase(options),
       task_(task),
       assets_(require_assets(std::move(assets))),
-      ar_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.ar_weight_context_mb"}, 2048ull * 1024ull * 1024ull)),
+      ar_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.ar_weight_context_mb"}, 8ull * 1024ull * 1024ull)),
       ar_prefill_graph_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.ar_prefill_graph_arena_mb", "vevo2.ar_prefill_graph_context_mb"}, 4ull * 1024ull * 1024ull)),
       ar_decode_graph_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.ar_decode_graph_arena_mb", "vevo2.ar_decode_graph_context_mb"}, 4ull * 1024ull * 1024ull)),
       ar_weight_storage_type_(
           resolve_matmul_weight_type(options, "vevo2.ar_weight_type", engine::assets::TensorStorageType::F32)),
       reference_execution_context_(options.backend),
-      whisper_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.whisper_weight_context_mb"}, 256ull * 1024ull * 1024ull)),
+      whisper_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.whisper_weight_context_mb"}, 8ull * 1024ull * 1024ull)),
       whisper_graph_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.whisper_graph_arena_mb", "vevo2.whisper_graph_context_mb"}, 4ull * 1024ull * 1024ull)),
       whisper_matmul_weight_storage_type_(
           resolve_matmul_weight_type(options, "vevo2.whisper_weight_type", engine::assets::TensorStorageType::Native)),
       whisper_conv_weight_storage_type_(
           resolve_conv_weight_type(options, "vevo2.whisper_conv_weight_type", engine::assets::TensorStorageType::Native)),
-      tokenizer_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.tokenizer_weight_context_mb"}, 768ull * 1024ull * 1024ull)),
+      tokenizer_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.tokenizer_weight_context_mb"}, 8ull * 1024ull * 1024ull)),
       tokenizer_graph_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.tokenizer_graph_arena_mb", "vevo2.tokenizer_graph_context_mb"}, 4ull * 1024ull * 1024ull)),
       tokenizer_matmul_weight_storage_type_(
           resolve_matmul_weight_type(options, "vevo2.tokenizer_weight_type", engine::assets::TensorStorageType::Native)),
       tokenizer_conv_weight_storage_type_(
           resolve_conv_weight_type(options, "vevo2.tokenizer_conv_weight_type", engine::assets::TensorStorageType::Native)),
-      fm_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.fm_weight_context_mb"}, 2048ull * 1024ull * 1024ull)),
+      fm_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.fm_weight_context_mb"}, 8ull * 1024ull * 1024ull)),
       fm_graph_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.fm_graph_arena_mb", "vevo2.fm_graph_context_mb"}, 32ull * 1024ull * 1024ull)),
       fm_matmul_weight_storage_type_(
           resolve_matmul_weight_type(options, "vevo2.fm_weight_type", engine::assets::TensorStorageType::Native)),
       fm_conv_weight_storage_type_(
           resolve_conv_weight_type(options, "vevo2.fm_conv_weight_type", engine::assets::TensorStorageType::Native)),
-      vocoder_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.vocoder_weight_context_mb"}, 1024ull * 1024ull * 1024ull)),
+      vocoder_weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.vocoder_weight_context_mb"}, 8ull * 1024ull * 1024ull)),
       vocoder_graph_context_bytes_(runtime::parse_size_mb_option(options.options, {"vevo2.vocoder_graph_arena_mb", "vevo2.vocoder_graph_context_mb"}, 4ull * 1024ull * 1024ull)),
       vocoder_matmul_weight_storage_type_(
           resolve_matmul_weight_type(options, "vevo2.vocoder_weight_type", engine::assets::TensorStorageType::Native)),
@@ -1085,19 +1086,19 @@ Vevo2Request Vevo2Session::make_request(const runtime::TaskRequest & request) co
         out.generation.num_inference_steps = *value;
     }
     if (out.generation.num_inference_steps <= 0) {
-        throw std::runtime_error("Vevo2 num_inference_steps must be positive");
+        throw runtime::InvalidRequestError("Vevo2 num_inference_steps must be positive");
     }
     if (const auto fm_noise_file = runtime::find_option(request.options, {"fm_noise_file"})) {
         out.generation.fm_noise_file = *fm_noise_file;
     }
     if (out.generation.max_new_tokens <= 0) {
-        throw std::runtime_error("Vevo2 max_tokens must be positive");
+        throw runtime::InvalidRequestError("Vevo2 max_tokens must be positive");
     }
     if (!(out.generation.temperature > 0.0F)) {
-        throw std::runtime_error("Vevo2 temperature must be positive");
+        throw runtime::InvalidRequestError("Vevo2 temperature must be positive");
     }
     if (!(out.generation.repetition_penalty > 0.0F)) {
-        throw std::runtime_error("Vevo2 repetition_penalty must be positive");
+        throw runtime::InvalidRequestError("Vevo2 repetition_penalty must be positive");
     }
 
     if (const auto source_path = runtime::find_option(request.options, {"source_audio"})) {

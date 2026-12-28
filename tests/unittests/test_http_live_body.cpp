@@ -25,12 +25,16 @@
 #endif
 
 #include "test_assert.h"
+#include "../../app/server/unix_socket_listener.h"
+#include <filesystem>
+#include <fstream>
 
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <iostream>
 #include <istream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -52,6 +56,7 @@ using engine::test::require;
 using engine::test::require_eq;
 
 constexpr int kPort = 18094;
+std::string unix_path;
 constexpr const char * kLivePath = "/v1/audio/transcriptions/live";
 
 // The socket API's handle type is not `int` on Windows, and narrowing it there
@@ -69,11 +74,136 @@ bool stop_requested() {
     return g_stop.load();
 }
 
+std::atomic<bool> g_waiting_for_disconnect{false};
+std::atomic<bool> g_saw_disconnect{false};
+
+std::string payload(size_t length, unsigned char seed);
+
+// Large enough that a client which stops reading fills every socket buffer.
+constexpr size_t kLargeStreamPieces = 256;
+constexpr size_t kLargeStreamPieceBytes = 64 * 1024;
+
+// Held while a large stream is written, as the server holds a model.
+std::mutex g_model_mutex;
+std::atomic<int> g_streams_finished{0};
+std::atomic<int> g_streams_failed{0};
+std::atomic<int> g_last_stream_ms{0};
+std::atomic<int> g_stream_send_timeout_ms{0};
+
 // Reports what the body stream actually yielded, so a test can tell a complete
 // body from a truncated one and a truncation from an error.
 class EchoHandler final : public minitts::server::IHttpHandler {
 public:
     minitts::server::HttpResponse handle(const minitts::server::HttpRequest & request) override {
+        if (request.path == "/test/stream") {
+            minitts::server::HttpResponse response;
+            response.content_type = "text/event-stream";
+            response.stream_body = [](minitts::server::HttpStreamWriter & writer) {
+                writer.write("data: first\n\n");
+                writer.write("data: second\n\n");
+            };
+            return response;
+        }
+        if (request.path == "/test/binary-response") {
+            minitts::server::HttpResponse response;
+            response.status = 200;
+            response.content_type = "application/octet-stream";
+            response.headers["X-Test-Header"] = "preserved";
+            response.body.resize(256 * 1024);
+            for (size_t i = 0; i < response.body.size(); ++i) {
+                response.body[i] = static_cast<char>((i * 31) & 0xff);
+            }
+            return response;
+        }
+        if (request.path == "/test/empty-response") {
+            minitts::server::HttpResponse response;
+            response.status = 204;
+            response.content_type = "text/plain";
+            return response;
+        }
+        if (request.path == "/test/chunked-binary") {
+            minitts::server::HttpResponse response;
+            response.status = 200;
+            response.content_type = "application/octet-stream";
+            response.stream_body = [](minitts::server::HttpStreamWriter & writer) {
+                writer.write("");
+                writer.write("hello");
+                std::string bin(1024, '\0');
+                for (size_t i = 0; i < bin.size(); ++i) {
+                    bin[i] = static_cast<char>((i * 7) & 0xff);
+                }
+                writer.write(bin);
+                writer.write("!");
+            };
+            return response;
+        }
+        if (request.path == "/test/large-sse" || request.path == "/test/large-raw") {
+            minitts::server::HttpResponse response;
+            response.content_type =
+                request.path == "/test/large-sse" ? "text/event-stream" : "application/octet-stream";
+            response.stream_body = [](minitts::server::HttpStreamWriter & writer) {
+                const std::lock_guard<std::mutex> model(g_model_mutex);
+                const auto start = std::chrono::steady_clock::now();
+                try {
+                    for (size_t i = 0; i < kLargeStreamPieces; ++i) {
+                        writer.write(payload(kLargeStreamPieceBytes, static_cast<unsigned char>(i)));
+                    }
+                } catch (const std::exception &) {
+                    g_streams_failed.fetch_add(1);
+                    // The client reads again by now. A recipe can still write from another thread.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    writer.write("late");
+                    return;
+                }
+                g_last_stream_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start).count());
+                g_streams_finished.fetch_add(1);
+            };
+            return response;
+        }
+        if (request.path == "/test/failing-sse" || request.path == "/test/large-failing-sse") {
+            minitts::server::HttpResponse response;
+            response.content_type = "text/event-stream";
+            const size_t extra =
+                request.path == "/test/large-failing-sse" ? kLargeStreamPieces * kLargeStreamPieceBytes : 0;
+            response.stream_body = [extra](minitts::server::HttpStreamWriter & writer) {
+                writer.write("data: first\n\n");
+                throw std::runtime_error("model failed" + std::string(extra, 'x'));
+            };
+            return response;
+        }
+        if (request.path == "/test/disconnect") {
+            // The default transport can report a departed client on a buffered body.
+            if (!request.client_disconnected) {
+                return minitts::server::json_response("{\"probe\":false}");
+            }
+            if (request.query == "stay") {
+                const bool gone = request.client_disconnected();
+                return minitts::server::json_response(gone ? "{\"gone\":true}" : "{\"gone\":false}");
+            }
+            g_waiting_for_disconnect = true;
+            for (int attempt = 0; attempt < 200 && !g_saw_disconnect; ++attempt) {
+                g_saw_disconnect = request.client_disconnected();
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            g_waiting_for_disconnect = false;
+            return minitts::server::json_response("{}");
+        }
+        if (request.path == "/test/throw") {
+            throw std::runtime_error("controlled handler error");
+        }
+        if (request.body_stream && request.query == "reject") {
+            return minitts::server::json_response("{}", 400);
+        }
+        if (request.body_stream && request.query == "echo") {
+            minitts::server::HttpResponse response;
+            response.stream_body = [input = request.body_stream](minitts::server::HttpStreamWriter & writer) {
+                std::ostringstream body;
+                body << input->rdbuf();
+                writer.write(body.str());
+            };
+            return response;
+        }
         if (request.body_stream == nullptr) {
             return minitts::server::json_response(
                 "{\"stream\":false,\"buffered\":" + std::to_string(request.body.size()) + "}");
@@ -127,6 +257,10 @@ public:
         return tight;
     }
 
+    int stream_send_timeout_ms() const override {
+        return g_stream_send_timeout_ms.load();
+    }
+
     mutable std::atomic<int> limits_queries{0};
 };
 
@@ -142,6 +276,23 @@ void close_socket(socket_t handle) {
 // on its own thread, and a sleep long enough to always win is either flaky or
 // wasteful.
 socket_t connect_to_server() {
+#ifndef _WIN32
+    if (!unix_path.empty()) {
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        std::memcpy(address.sun_path, unix_path.c_str(), unix_path.size() + 1);
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            const socket_t handle = socket(AF_UNIX, SOCK_STREAM, 0);
+            require(handle != kInvalidSocket, "could not create Unix client socket");
+            if (connect(handle, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
+                return handle;
+            }
+            close_socket(handle);
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        throw std::runtime_error("could not connect to the Unix test server");
+    }
+#endif
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(static_cast<uint16_t>(kPort));
@@ -172,10 +323,16 @@ void send_raw(socket_t handle, const std::string & data) {
     }
 }
 
-std::string read_reply(socket_t handle) {
+// A positive pause makes a slow client that never stops reading.
+std::string read_reply(socket_t handle, size_t pause_every = 0, int pause_ms = 0) {
     std::string reply;
     char buffer[4096];
+    size_t next_pause = pause_every;
     for (;;) {
+        if (pause_every > 0 && reply.size() >= next_pause) {
+            next_pause += pause_every;
+            std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
+        }
 #ifdef _WIN32
         const int received = recv(handle, buffer, sizeof(buffer), 0);
 #else
@@ -204,19 +361,23 @@ std::string headers_with_encoding(const char * path, const std::string & encodin
 // Sends `body` as one chunk per entry and returns the server's reply.
 std::string round_trip(const std::vector<std::string> & chunks, bool terminate = true,
                        const char * path = kLivePath, const std::string & raw_tail = {}) {
-    const socket_t handle = connect_to_server();
-    send_raw(handle, headers_for(path, true));
+    std::string request = headers_for(path, true);
     for (const auto & piece : chunks) {
         std::ostringstream frame;
         frame << std::hex << piece.size() << "\r\n" << piece << "\r\n";
-        send_raw(handle, frame.str());
+        request += frame.str();
     }
     if (!raw_tail.empty()) {
-        send_raw(handle, raw_tail);
+        request += raw_tail;
     }
     if (terminate) {
-        send_raw(handle, "0\r\n\r\n");
-    } else {
+        request += "0\r\n\r\n";
+    }
+    // Invalid fixtures can be rejected before the body finishes arriving.
+    // Submit the complete fixture before reading its specific error response.
+    const socket_t handle = connect_to_server();
+    send_raw(handle, request);
+    if (!terminate) {
 #ifdef _WIN32
         shutdown(handle, SD_SEND);
 #else
@@ -227,6 +388,43 @@ std::string round_trip(const std::vector<std::string> & chunks, bool terminate =
     close_socket(handle);
     return reply;
 }
+
+#if !defined(AUDIOCPP_TEST_PARALLEL_HTTP)
+// Returns the body of a chunked reply. `complete` is false without the final chunk.
+std::string dechunk(const std::string & reply, bool & complete) {
+    complete = false;
+    std::string body;
+    size_t at = reply.find("\r\n\r\n");
+    require(at != std::string::npos, "chunked reply has no headers");
+    at += 4;
+    for (;;) {
+        const size_t end = reply.find("\r\n", at);
+        if (end == std::string::npos) {
+            return body;
+        }
+        const size_t size = std::stoul(reply.substr(at, end - at), nullptr, 16);
+        if (size == 0) {
+            complete = reply.compare(end, std::string::npos, "\r\n\r\n") == 0;
+            return body;
+        }
+        body.append(reply, end + 2, size);
+        at = end + 2 + size + 2;
+        if (at > reply.size()) {
+            return body;
+        }
+    }
+}
+
+constexpr int kStreamSendTimeoutMs = 2000;
+
+// A fixed receive buffer keeps the kernel from absorbing a large stream.
+socket_t connect_with_small_buffer() {
+    const socket_t handle = connect_to_server();
+    const int receive_bytes = 64 * 1024;
+    setsockopt(handle, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&receive_bytes), sizeof(receive_bytes));
+    return handle;
+}
+#endif
 
 bool contains(const std::string & haystack, const std::string & needle) {
     return haystack.find(needle) != std::string::npos;
@@ -251,8 +449,50 @@ size_t byte_sum(const std::string & data) {
 
 }  // namespace
 
-int main() {
-#if defined(AUDIOCPP_TEST_PARALLEL_HTTP) && defined(SIGPIPE)
+int main(int argc, char ** argv) {
+#ifndef _WIN32
+    std::filesystem::path directory;
+    if (argc == 2 && std::string(argv[1]) == "--unix") {
+        char pattern[] = "/tmp/audiocpp-uds-XXXXXX";
+        const auto created = ::mkdtemp(pattern);
+        require(created != nullptr, "could not create Unix socket test directory");
+        directory = created;
+        unix_path = (directory / "http.sock").string();
+        // Failure must not remove an existing file or an active listener.
+        const auto occupied = (directory / "occupied").string();
+        { std::ofstream file(occupied); file << "keep"; }
+        bool rejected = false;
+        try { minitts::server::UnixSocketListener listener(occupied); }
+        catch (const std::runtime_error &) { rejected = true; }
+        require(rejected, "existing file was accepted as a socket path");
+        std::ifstream file(occupied); std::string contents; file >> contents;
+        require(contents == "keep", "existing file changed after failed bind");
+        file.close(); std::filesystem::remove(occupied);
+        for (const auto & invalid : {std::string{}, std::string(256, 'x'), std::string("bad\0path", 8)}) {
+            rejected = false;
+            try { minitts::server::UnixSocketListener listener(invalid); }
+            catch (const std::runtime_error &) { rejected = true; }
+            require(rejected, "invalid Unix socket path was accepted");
+        }
+        {
+            minitts::server::UnixSocketListener owner(unix_path);
+            rejected = false;
+            try { minitts::server::UnixSocketListener duplicate(unix_path); }
+            catch (const std::runtime_error &) { rejected = true; }
+            require(rejected && std::filesystem::is_socket(unix_path), "failed bind removed active listener");
+        }
+        require(!std::filesystem::exists(unix_path), "listener did not clean up its socket");
+        {
+            minitts::server::UnixSocketListener owner(unix_path);
+            std::filesystem::remove(unix_path);
+            std::ofstream replacement(unix_path); replacement << "replacement";
+        }
+        require(std::filesystem::is_regular_file(unix_path), "cleanup removed a replacement file");
+        std::filesystem::remove(unix_path);
+    }
+#endif
+    const std::string host = unix_path.empty() ? "127.0.0.1" : "unix:" + unix_path;
+#if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
 #ifdef _WIN32
@@ -266,13 +506,169 @@ int main() {
     constexpr uint64_t kMaxBufferedBody = 2ull * 1024ull * 1024ull * 1024ull;
     std::thread server([&] {
 #if defined(AUDIOCPP_TEST_PARALLEL_HTTP)
-        minitts::server::serve_parallel_http("127.0.0.1", kPort, handler, stop_requested, kMaxBufferedBody);
+        minitts::server::serve_parallel_http(host, kPort, handler, stop_requested, kMaxBufferedBody);
 #else
-        minitts::server::serve_http("127.0.0.1", kPort, handler, stop_requested, kMaxBufferedBody);
+        minitts::server::serve_http(host, kPort, handler, stop_requested, kMaxBufferedBody);
 #endif
     });
     try {
     // No startup sleep: connect_to_server() retries until the listener is up.
+
+    const std::string interim = "HTTP/1.1 100 Continue\r\n\r\n";
+    const auto connect_for_expect = [] {
+        const auto handle = connect_to_server();
+#ifdef _WIN32
+        const DWORD timeout = 3000;
+#else
+        const timeval timeout{3, 0};
+#endif
+        if (setsockopt(handle, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof(timeout)) != 0) {
+            close_socket(handle);
+            require(false, "could not set receive timeout");
+        }
+        return handle;
+    };
+    const auto upload = [&](const std::string & path, bool chunked, const std::string & expected) {
+        const auto handle = connect_for_expect();
+        send_raw(handle, "POST " + path + " HTTP/1.1\r\nHost: test\r\nExpect: 100-Continue\r\n" +
+                         (chunked ? "Transfer-Encoding: chunked\r\n\r\n" : "Content-Length: 4\r\n\r\n"));
+        std::string first;
+        while (first.size() < interim.size()) {
+            char buf[32];
+            const auto n = recv(handle, buf, static_cast<int>(interim.size() - first.size()), 0);
+            if (n <= 0) break;
+            first.append(buf, static_cast<size_t>(n));
+        }
+        if (first != interim) {
+            close_socket(handle);
+            require(false, "expected 100 Continue before uploading to " + path + ", got " + first);
+        }
+        send_raw(handle, chunked ? "4\r\nabcd\r\n0\r\n\r\n" : "abcd");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        require(reply.find("HTTP/1.1 200 OK") == 0 && !contains(reply, interim) && contains(reply, expected),
+                "unexpected upload response: " + reply);
+    };
+    upload("/v1/audio/speech", false, "\"buffered\":4");
+    upload("/v1/audio/speech", true, "\"buffered\":4");
+    upload(kLivePath, true, "\"bytes\":4");
+    upload(std::string(kLivePath) + "?echo", true, "abcd");
+
+    const auto final_only = [&](const std::string & request, const std::string & status) {
+        const auto handle = connect_for_expect();
+        send_raw(handle, request);
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        require(reply.find("HTTP/1.1 " + status) == 0 && !contains(reply, interim), "unexpected response: " + reply);
+    };
+    const std::string headers = "POST / HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Length: ";
+    final_only(headers + "0\r\n\r\n", "200");
+    final_only(headers + "bad\r\n\r\n", "400");
+    final_only(headers + std::to_string(kMaxBufferedBody + 1) + "\r\n\r\n", "413");
+    final_only("POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nabcd", "200");
+    final_only(std::string("POST ") + kLivePath +
+               "?reject HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n", "400");
+
+    {
+        const auto handle = connect_to_server();
+        send_raw(handle, "GET /test/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "200 OK"), "stream request failed: " + reply);
+        require(contains(reply, "text/event-stream"), "stream content type was lost");
+        require(contains(reply, "data: first\n\n") && contains(reply, "data: second\n\n"),
+            "stream response lost an event: " + reply);
+        require(reply.size() >= 5 && reply.substr(reply.size() - 5) == "0\r\n\r\n",
+            "chunked stream did not terminate correctly");
+    }
+
+    // A handler can tell a waiting client from one that closed the connection.
+    {
+        auto handle = connect_to_server();
+        send_raw(handle, "POST /test/disconnect?stay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+#if defined(AUDIOCPP_TEST_PARALLEL_HTTP)
+        require(contains(reply, "{\"probe\":false}"), "parallel transport must leave the probe unset: " + reply);
+#else
+        require(contains(reply, "{\"gone\":false}"), "a waiting client was reported gone: " + reply);
+
+        handle = connect_to_server();
+        send_raw(handle, "POST /test/disconnect HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+        for (int attempt = 0; attempt < 200 && !g_waiting_for_disconnect; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        require(g_waiting_for_disconnect && !g_saw_disconnect, "the handler did not start with a live client");
+        close_socket(handle);
+        for (int attempt = 0; attempt < 200 && g_waiting_for_disconnect; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        require(g_saw_disconnect, "a closed connection was not reported to the handler");
+#endif
+    }
+
+    // Large non-streaming binary response (with embedded NUL bytes) must arrive
+    // byte-identical with accurate Content-Length and custom headers preserved.
+    {
+        const auto handle = connect_to_server();
+        send_raw(handle, "GET /test/binary-response HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        const auto sep = reply.find("\r\n\r\n");
+        require(sep != std::string::npos, "binary response missing header terminator");
+        const std::string headers = reply.substr(0, sep);
+        const std::string body = reply.substr(sep + 4);
+        require(contains(headers, "HTTP/1.1 200 OK"), "binary response status wrong: " + headers);
+        require(contains(headers, "Content-Length: 262144"), "binary response Content-Length wrong: " + headers);
+        require(contains(headers, "X-Test-Header: preserved"), "binary response lost custom header");
+        require(body.size() == 256 * 1024, "binary response body size mismatch");
+        for (size_t i = 0; i < body.size(); ++i) {
+            require(body[i] == static_cast<char>((i * 31) & 0xff),
+                    "binary response byte mismatch at offset " + std::to_string(i));
+        }
+    }
+
+    // Empty non-streaming response (204 No Content).
+    {
+        const auto handle = connect_to_server();
+        send_raw(handle, "GET /test/empty-response HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        const auto sep = reply.find("\r\n\r\n");
+        require(sep != std::string::npos, "empty response missing header terminator");
+        require(contains(reply.substr(0, sep), "HTTP/1.1 204 No Content"), "empty response status wrong");
+        require(contains(reply.substr(0, sep), "Content-Length: 0"), "empty response Content-Length wrong");
+        require(reply.size() == sep + 4, "empty response unexpectedly had body bytes");
+    }
+
+    // Chunked streaming response with empty, ASCII, and 1024-byte (0x400) binary
+    // chunks must emit exact hex chunk framing and preserve embedded NUL bytes.
+    {
+        const auto handle = connect_to_server();
+        send_raw(handle, "GET /test/chunked-binary HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        const auto sep = reply.find("\r\n\r\n");
+        require(sep != std::string::npos, "chunked binary response missing header terminator");
+        require(contains(reply.substr(0, sep), "Transfer-Encoding: chunked"),
+                "chunked binary response missing Transfer-Encoding");
+        std::string expected = "5\r\nhello\r\n400\r\n";
+        for (size_t i = 0; i < 1024; ++i) {
+            expected.push_back(static_cast<char>((i * 7) & 0xff));
+        }
+        expected += "\r\n1\r\n!\r\n0\r\n\r\n";
+        require(reply.substr(sep + 4) == expected, "chunked binary framing mismatch");
+    }
+
+    // Handler exception must serialize a 500 error response cleanly.
+    {
+        const auto handle = connect_to_server();
+        send_raw(handle, "GET /test/throw HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "HTTP/1.1 500 Internal Server Error"), "throw response status wrong: " + reply);
+        require(contains(reply, "controlled handler error"), "throw response body missing error message: " + reply);
+    }
 
     // A body split into several chunks must arrive byte-identical and complete.
     {
@@ -408,8 +804,7 @@ int main() {
     // incremental path rather than accept it.
     for (const std::string encoding : {"notchunked", "chunked-garbage", "gzip, chunked"}) {
         const socket_t handle = connect_to_server();
-        send_raw(handle, headers_with_encoding(kLivePath, encoding));
-        send_raw(handle, "4\r\nabcd\r\n0\r\n\r\n");
+        send_raw(handle, headers_with_encoding(kLivePath, encoding) + "4\r\nabcd\r\n0\r\n\r\n");
         const std::string reply = read_reply(handle);
         close_socket(handle);
         require(contains(reply, "\"stream\":false"),
@@ -425,13 +820,148 @@ int main() {
         send_raw(handle,
                  std::string("POST ") + kLivePath +
                      " HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: gzip\r\n"
-                     "Transfer-Encoding: chunked\r\n\r\n");
-        send_raw(handle, "4\r\nabcd\r\n0\r\n\r\n");
+                     "Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n");
         const std::string reply = read_reply(handle);
         close_socket(handle);
         require(contains(reply, "\"stream\":false"),
                 "a transfer-coding chain split across header lines must not select the "
                 "incremental path: " + reply);
+    }
+
+    // Conflicting Content-Length headers must be rejected (RFC 9112 §6.3), while
+    // identical duplicate Content-Length headers remain valid.
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Content-Length: 4\r\nContent-Length: 10\r\n\r\nabcd");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "conflicting Content-Length headers"),
+                "conflicting Content-Length headers must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Content-Length: 4\r\nContent-Length: 4\r\n\r\nabcd");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "200 OK") && contains(reply, "\"buffered\":4"),
+                "identical duplicate Content-Length headers should succeed: " + reply);
+    }
+
+    // Client-side framing errors must return 4xx (not 500 Internal Server Error).
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle, "INVALID_REQUEST_LINE\r\n\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "invalid HTTP request line"),
+                "invalid HTTP request line must return 400 Bad Request: " + reply);
+    }
+    for (const char * bad_cl : {"abc", "-5"}) {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 std::string("POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\nContent-Length: ") +
+                 bad_cl + "\r\n\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "invalid Content-Length header"),
+                std::string("invalid Content-Length '") + bad_cl + "' must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Content-Length: 999999999999\r\n\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "413 Payload Too Large") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "request body exceeds the maximum"),
+                "oversize Content-Length must return 413 Payload Too Large: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        std::string huge_header = "GET /health HTTP/1.1\r\nHost: test\r\nX-Pad: ";
+        huge_header.append(1024 * 1024 + 64, 'a');
+        send_raw(handle, huge_header);
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "431 Request Header Fields Too Large") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "HTTP headers exceed 1 MiB"),
+                "oversize headers must return 431 Request Header Fields Too Large: " + reply);
+    }
+
+    // Buffered chunked framing/size errors must also return 4xx (not 500).
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\nzz\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "invalid chunk size"),
+                "invalid chunk size must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n4\r\nabcdXX");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "not terminated by CRLF"),
+                "missing chunk CRLF must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n" + std::string(9000, 'a') + "\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "oversized chunk header"),
+                "oversized chunk header must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n100000000\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "413 Payload Too Large") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "chunk size exceeds the maximum"),
+                "oversized chunk size must return 413 Payload Too Large: " + reply);
+    }
+
+    // A header terminator (\r\n\r\n) split across separate receives must still be
+    // found by the incremental header scan.
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle, "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r");
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        send_raw(handle, "\nabcd");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "200 OK") && contains(reply, "\"buffered\":4"),
+                "split header terminator should parse cleanly: " + reply);
     }
 
     // A chunk header line past the cap must be rejected, including when its
@@ -547,12 +1077,84 @@ int main() {
             "live-ingest limits must not be resolved for a non-live route");
     }
 
+#if !defined(AUDIOCPP_TEST_PARALLEL_HTTP)
+    // A streamed response is written while the model is held, so a client that stops
+    // reading must be dropped, and one that is only slow must not be.
+    {
+        std::string expected;
+        for (size_t i = 0; i < kLargeStreamPieces; ++i) {
+            expected += payload(kLargeStreamPieceBytes, static_cast<unsigned char>(i));
+        }
+        g_stream_send_timeout_ms = kStreamSendTimeoutMs;
+        for (const std::string path : {"/test/large-sse", "/test/large-raw"}) {
+            const int failed = g_streams_failed.load();
+            const socket_t stalled = connect_with_small_buffer();
+            send_raw(stalled, headers_for(path.c_str(), false));
+            for (int attempt = 0; attempt < 1200 && g_streams_failed.load() == failed; ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            const bool dropped = g_streams_failed.load() == failed + 1;
+            if (!dropped) {
+                close_socket(stalled);
+            }
+            require(dropped, "a client that stopped reading must not hold the model: " + path);
+            bool complete = true;
+            const std::string partial = dechunk(read_reply(stalled), complete);
+            close_socket(stalled);
+            require(!complete, "a dropped stream must not look complete: " + path);
+            require(expected.compare(0, partial.size(), partial) == 0,
+                    "a dropped stream must hold only stream bytes: " + path);
+
+            for (const int pause_ms : {0, 100}) {
+                const int finished = g_streams_finished.load();
+                const socket_t handle = connect_with_small_buffer();
+                send_raw(handle, headers_for(path.c_str(), false));
+                const std::string body = dechunk(read_reply(handle, 512 * 1024, pause_ms), complete);
+                close_socket(handle);
+                require(complete && body == expected,
+                        "a client that keeps reading must get the whole stream: " + path);
+                require_eq(g_streams_finished.load(), finished + 1, "stream must finish: " + path);
+                require(pause_ms == 0 || g_last_stream_ms.load() > kStreamSendTimeoutMs,
+                        "the slow client must take longer than the send timeout");
+            }
+        }
+
+        // A model failure is not a send failure: the client still gets the error event
+        // and a complete body.
+        const socket_t handle = connect_to_server();
+        send_raw(handle, headers_for("/test/failing-sse", false));
+        bool complete = false;
+        const std::string body = dechunk(read_reply(handle), complete);
+        close_socket(handle);
+        require(complete && contains(body, "data: first") && contains(body, "model failed"),
+                "a failed stream must end with an error event: " + body);
+
+        // The error event itself can time out. No second response may follow the headers.
+        const socket_t late = connect_with_small_buffer();
+        send_raw(late, headers_for("/test/large-failing-sse", false));
+        std::this_thread::sleep_for(std::chrono::milliseconds(kStreamSendTimeoutMs * 5 / 2));
+        const std::string reply = read_reply(late);
+        close_socket(late);
+        g_stream_send_timeout_ms = 0;
+        require(contains(reply, "HTTP/1.1 200") && !contains(reply, "HTTP/1.1 500"),
+                "a stream that started must not turn into an error response");
+    }
+#endif
+
     } catch (const std::exception & error) {
         std::cerr << "framing failure: " << error.what() << '\n';
         g_stop.store(true); server.join(); return 1;
     }
     g_stop.store(true);
     server.join();
+#ifndef _WIN32
+    if (!unix_path.empty()) {
+        require(!std::filesystem::exists(unix_path), "graceful shutdown left the Unix socket behind");
+        { minitts::server::UnixSocketListener restarted(unix_path); }
+        require(!std::filesystem::exists(unix_path), "restarted listener did not clean up");
+        std::filesystem::remove(directory);
+    }
+#endif
     std::cout << "http_live_body_test: all cases passed\n";
     return 0;
 }

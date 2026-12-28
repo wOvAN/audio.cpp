@@ -89,6 +89,18 @@
         "required": false
       },
       {
+        "name": "semantic_codes",
+        "type": "string",
+        "description": "Complete JSON array of 25 Hz semantic codec indices to render without continuation.",
+        "required": false
+      },
+      {
+        "name": "semantic_codes_file",
+        "type": "string",
+        "description": "Path to a complete JSON array of 25 Hz semantic codec indices.",
+        "required": false
+      },
+      {
         "name": "semantic_prefix",
         "type": "string",
         "description": "JSON array of semantic codec indices to force as the start of the music stream.",
@@ -117,6 +129,14 @@
         "name": "guidance_scale",
         "type": "float",
         "description": "Semantic classifier-free guidance scale. Default follows the upstream route defaults. Omitted defaults to 1.01 with cot=off, otherwise 1.0.",
+        "required": false,
+        "min": 0,
+        "max": 20
+      },
+      {
+        "name": "lyrics_guidance_scale",
+        "type": "float",
+        "description": "Separate lyrics guidance for semantic generation. Omitted or equal to guidance_scale uses the existing single-guidance path. A different value adds a style-only decoder stream.",
         "required": false,
         "min": 0,
         "max": 20
@@ -384,6 +404,43 @@
         "default": "auto"
       },
       {
+        "name": "perf_mode",
+        "type": "enum",
+        "description": "Performance preset; cuda_perf packs AR projections, aligns KV capacity to 256 tokens, retains stages and caps VAE tiles at 512 frames. Explicit controls override the preset. May change audio and substantially increase peak VRAM.",
+        "values": [
+          "off",
+          "cuda_perf"
+        ],
+        "required": false,
+        "default": "off"
+      },
+      {
+        "name": "packed_projections",
+        "type": "bool",
+        "description": "Pack AR QKV and gate/up projections without changing weight dtype. Default false, true with cuda_perf. Explicit values override the preset.",
+        "required": false
+      },
+      {
+        "name": "kv_cache_alignment",
+        "type": "int",
+        "description": "AR KV capacity alignment in tokens; values above 1 also use cached CUDA CFG attention windows of this size. Default 1, or 256 with cuda_perf; may use more memory and change numerics. Explicit values override the preset.",
+        "required": false,
+        "min": 1
+      },
+      {
+        "name": "mem_saver",
+        "type": "bool",
+        "description": "Release AR/NAR runtimes and VAE graphs after generation. Default true, false with cuda_perf. Disabling retains stages and can substantially increase peak VRAM.",
+        "required": false
+      },
+      {
+        "name": "vae_tile_frames",
+        "type": "int",
+        "description": "Latent core frames per VAE tile; defaults to model configuration, capped at 512 with cuda_perf. Explicit values override the cap. The halo is unchanged; different boundaries can change numerical results.",
+        "required": false,
+        "min": 1
+      },
+      {
         "name": "attention_tile_rows",
         "type": "int",
         "description": "Query rows per eager NAR attention tile; nonpositive values select automatic tiling to keep each score matrix below 3 GiB.",
@@ -446,6 +503,50 @@
       ]
     },
     {
+      "id": "yue2_rs_ftw_4_6b_q8_0",
+      "display_name": "YuE2 RS-FTW 4.6B Q8_0",
+      "format": "gguf",
+      "precision": "q8_0",
+      "target_directory": "Yue2-3B-GGUF/rs-ftw-4.6b",
+      "files": [
+        "rs-ftw-4.6b/yue2-rs-ftw-4.6b-q8_0.gguf"
+      ],
+      "strip_prefix": "rs-ftw-4.6b"
+    },
+    {
+      "id": "yue2_rs_ftw_4_6b_bf16",
+      "display_name": "YuE2 RS-FTW 4.6B BF16",
+      "format": "gguf",
+      "precision": "bf16",
+      "target_directory": "Yue2-3B-GGUF/rs-ftw-4.6b",
+      "files": [
+        "rs-ftw-4.6b/yue2-rs-ftw-4.6b-bf16.gguf"
+      ],
+      "strip_prefix": "rs-ftw-4.6b"
+    },
+    {
+      "id": "yue2_rs_ftw_4_6b_v2_q8_0",
+      "display_name": "YuE2 RS-FTW 4.6B v2 Q8_0",
+      "format": "gguf",
+      "precision": "q8_0",
+      "target_directory": "Yue2-3B-GGUF/rs-ftw-4.6b-v2",
+      "files": [
+        "rs-ftw-4.6b-v2/yue2-rs-ftw-4.6b-v2-q8_0.gguf"
+      ],
+      "strip_prefix": "rs-ftw-4.6b-v2"
+    },
+    {
+      "id": "yue2_rs_ftw_4_6b_v2_bf16",
+      "display_name": "YuE2 RS-FTW 4.6B v2 BF16",
+      "format": "gguf",
+      "precision": "bf16",
+      "target_directory": "Yue2-3B-GGUF/rs-ftw-4.6b-v2",
+      "files": [
+        "rs-ftw-4.6b-v2/yue2-rs-ftw-4.6b-v2-bf16.gguf"
+      ],
+      "strip_prefix": "rs-ftw-4.6b-v2"
+    },
+    {
       "id": "yue2_vae_f16",
       "display_name": "Yue2 VAE F16",
       "format": "gguf",
@@ -478,13 +579,43 @@
     {
       "format": "gguf",
       "roots": {
-        "model": "."
+        "model": ".",
+        "weights": "$gguf"
       },
       "files": {
         "model_config": "model:sidecars/yue2-model-config.json",
         "generation_config": "model:sidecars/yue2-generation-config.json",
         "tiktoken": "model:sidecars/yue2-qwen.tiktoken",
         "vae_config": "model:sidecars/yue2-vae-config.json"
+      },
+      "tensors": {
+        "model_weights": {
+          "source": "weights:",
+          "prefix": "model_weights"
+        },
+        "vae_weights": {
+          "source": "weights:",
+          "prefix": "vae_weights"
+        }
+      }
+    },
+    {
+      "format": "gguf",
+      "roots": {
+        "model": ".",
+        "weights": "$gguf"
+      },
+      "files": {
+        "model_config": "model:sidecars/yue2-model-config.json",
+        "generation_config": "model:sidecars/yue2-generation-config.json",
+        "tiktoken": "model:sidecars/yue2-qwen.tiktoken",
+        "vae_config": "model:sidecars/yue2-vae-config.json"
+      },
+      "tensors": {
+        "model_weights": {
+          "source": "weights:",
+          "prefix": "model_weights"
+        }
       }
     },
     {

@@ -1,11 +1,11 @@
 #pragma once
 
+#include "engine/framework/core/execution_context.h"
 #include "engine/framework/runtime/cache_slots.h"
 #include "engine/framework/runtime/session_base.h"
 #include "engine/framework/runtime/streaming_audio.h"
 #include "engine/framework/runtime/streaming_tts_session.h"
 #include "engine/models/voxcpm2/assets.h"
-#include "engine/models/voxcpm2/audiovae.h"
 #include "engine/models/voxcpm2/generator.h"
 
 #include <cstddef>
@@ -49,6 +49,11 @@ protected:
       const std::optional<runtime::AudioBuffer> &prompt_audio,
       const std::string &prompt_text,
       const std::optional<runtime::AudioBuffer> &reference_audio);
+  /** request.audio_input, or with `ultimate_clone` the voice reference itself (with its transcript as prompt_text). */
+  const std::optional<runtime::AudioBuffer> &prompt_audio_for_request(
+      const runtime::TaskRequest &request,
+      const std::optional<runtime::AudioBuffer> &reference_audio,
+      const std::string &prompt_text) const;
 
   runtime::TaskResult run_offline_request(const runtime::TaskRequest &request);
   runtime::TaskResult run_streaming_request(
@@ -59,9 +64,13 @@ protected:
   runtime::TaskSpec task_;
   std::shared_ptr<const VoxCPM2Assets> assets_;
   VoxCPM2FeatureGeneratorConfig generator_config_;
-  VoxCPM2AudioVAEDecoderConfig decoder_config_;
+  // Set by voxcpm2.exec_plan.audiovae.params.threads: the AudioVAE runs on its own CPU backend
+  // with its own threads, so streaming can decode a patch window while the
+  // generator works on the next patch. Declared before decoder_ so the decoder
+  // is destroyed first.
+  std::unique_ptr<engine::core::ExecutionContext> decoder_execution_context_;
   std::unique_ptr<VoxCPM2FeatureGeneratorRuntime> generator_;
-  std::unique_ptr<VoxCPM2AudioVAEDecoderRuntime> decoder_;
+  std::unique_ptr<codecs::DacAutoencoderRuntime> decoder_;
   runtime::CacheSlots<EncodedPromptCacheKey, EncodedPromptCacheEntry,
                       EncodedPromptCacheKeyEqual>
       encoded_prompt_cache_;

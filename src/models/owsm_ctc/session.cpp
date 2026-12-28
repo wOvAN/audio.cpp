@@ -1,9 +1,11 @@
 #include "engine/models/owsm_ctc/model.h"
+#include "engine/models/owsm/language.h"
 
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/audio/conversion.h"
 #include "engine/framework/audio/resampling.h"
 #include "engine/framework/debug/trace.h"
+#include "engine/framework/decoders/ctc_host_decoder.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/partial_text.h"
 #include "engine/framework/runtime/session_base.h"
@@ -82,21 +84,14 @@ private:
             throw std::runtime_error("OWSM-CTC v4 requires audio input");
         }
         const auto started = std::chrono::steady_clock::now();
-        auto language = runtime::find_option(request.options, {"language"}).value_or("eng");
-        const auto target = runtime::find_option(request.options, {"target_language"});
-        auto language_token = language == "auto" ? -1 : assets_->token_id("<" + language + ">");
-        const auto task_token = target.has_value()
-            ? assets_->token_id("<st_" + *target + ">")
-            : assets_->token_id("<asr>");
+        auto [language, target, language_token, task_token] =
+            engine::models::owsm::language_prompt(request.options, *assets_);
+        const auto output_language = target.value_or(language);
         const auto & input = *request.audio_input;
         auto mono = audio::convert_interleaved_audio_to_mono_linear_resampled(
             input.samples, input.sample_rate, input.channels, input.sample_rate);
         if (input.sample_rate != 16000) {
-            const auto resampled = audio::try_resample_mono_soxr(mono, input.sample_rate, 16000, {});
-            if (!resampled) {
-                throw std::runtime_error("OWSM-CTC v4 requires SOXR for resampling; provide 16 kHz audio");
-            }
-            mono = *resampled;
+            mono = audio::resample_mono_soxr_or_sinc(mono, input.sample_rate, 16000, {});
         }
         if (mono.empty()) {
             throw std::runtime_error("OWSM-CTC v4 audio input is empty");
@@ -118,12 +113,8 @@ private:
         runtime::PartialTextPublisher publisher;
         const auto decode_frames = [&]() {
             std::vector<int32_t> tokens;
-            int32_t previous = -1;
-            for (const auto token : frames) {
-                if (token != previous && token != assets_->config.blank_id) {
-                    tokens.push_back(token);
-                }
-                previous = token;
+            for (const auto & span : decoders::CtcHostDecoder(assets_->config.blank_id).decode(frames)) {
+                tokens.push_back(span.id);
             }
             return assets_->decode_visible(tokens);
         };
@@ -132,7 +123,7 @@ private:
                 auto delta = publisher.publish(text);
                 if (!delta.empty()) {
                     runtime::StreamEvent event;
-                    event.partial_text = runtime::Transcript{std::move(delta), target.value_or(language)};
+                    event.partial_text = runtime::Transcript{std::move(delta), output_language};
                     sink_(event);
                 }
             }
@@ -171,7 +162,7 @@ private:
             }
         }
         runtime::TaskResult result;
-        result.text_output = runtime::Transcript{decode_frames(), target.value_or(language)};
+        result.text_output = runtime::Transcript{decode_frames(), output_language};
         publish(result.text_output->text);
         debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(started));
         return result;

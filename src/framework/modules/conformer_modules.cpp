@@ -248,8 +248,12 @@ core::TensorValue DepthwiseConvSubsamplingModule::build(
     const std::vector<core::TensorValue> & stage_keep_masks) const {
     core::validate_rank_between(input, 3, 3, "subsampling.input");
     core::validate_last_dim(input, config_.input_features, "subsampling.input");
-    if (!stage_keep_masks.empty() && stage_keep_masks.size() != weights.stages.size() + 1) {
-        throw std::runtime_error("DepthwiseConvSubsampling requires one keep mask per downsampling stage");
+    const bool between = config_.mask_placement == SubsamplingMaskPlacement::BetweenStages;
+    const size_t mask_count = weights.stages.size() + (between ? 0 : 1);
+    if (!stage_keep_masks.empty() && stage_keep_masks.size() != mask_count) {
+        throw std::runtime_error(between
+            ? "DepthwiseConvSubsampling requires one keep mask between adjacent stages"
+            : "DepthwiseConvSubsampling requires one keep mask per downsampling stage");
     }
     const auto channels = config_.conv_channels;
     const int k = config_.kernel_size, s = config_.stride, p = config_.padding;
@@ -263,15 +267,18 @@ core::TensorValue DepthwiseConvSubsamplingModule::build(
     for (size_t i = 0; i < weights.stages.size(); ++i) {
         x = DepthwiseConv2dModule({channels, k, k, s, s, p, p, 1, 1, config_.use_bias})
             .build(ctx, x, weights.stages[i].depthwise);
-        if (!stage_keep_masks.empty()) {
+        if (!stage_keep_masks.empty() && !between) {
             x = TimeMask4dModule().build(ctx, x, stage_keep_masks[i + 1]);
         }
         x = Conv2dModule({channels, channels, 1, 1, 1, 1, 0, 0, 1, 1, config_.use_bias})
             .build(ctx, x, weights.stages[i].pointwise);
         x = ReluModule().build(ctx, x);
-        if (!stage_keep_masks.empty()) {
+        if (i + 1 < stage_keep_masks.size()) {
             x = TimeMask4dModule().build(ctx, x, stage_keep_masks[i + 1]);
         }
+    }
+    if (config_.output_frames) {
+        x = SliceModule({2, 0, *config_.output_frames}).build(ctx, x);
     }
     x = tensor_layout::swap_channel_time_axes_4d(ctx, x);
     x = core::wrap_tensor(ggml_cont(ctx.ggml, x.tensor), x.shape, x.type);
@@ -365,9 +372,11 @@ core::TensorValue ConformerBlockModule::build(
     const ConformerBlockWeights & weights) const {
     auto x = input;
     x = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.ffn1_norm);
-    auto ff1 = LinearModule({config_.hidden_size, config_.intermediate_size, config_.use_bias}).build(ctx, x, weights.ffn1_fc1);
-    ff1 = SiluModule().build(ctx, ff1);
-    ff1 = LinearModule({config_.intermediate_size, config_.hidden_size, config_.use_bias}).build(ctx, ff1, weights.ffn1_fc2);
+    FeedForwardConfig ffn_config{config_.hidden_size, config_.intermediate_size, config_.use_bias};
+    ffn_config.activation = config_.ffn_activation;
+    const FeedForwardModule ffn(ffn_config);
+    auto ff1 = ffn.build(ctx, x, {weights.ffn1_fc1.weight, weights.ffn1_fc1.bias,
+        weights.ffn1_fc2.weight, weights.ffn1_fc2.bias});
     auto ff1_half = core::wrap_tensor(ggml_scale(ctx.ggml, ff1.tensor, 0.5f), ff1.shape, GGML_TYPE_F32);
     x = core::wrap_tensor(ggml_add(ctx.ggml, input.tensor, ff1_half.tensor), input.shape, GGML_TYPE_F32);
 
@@ -379,9 +388,8 @@ core::TensorValue ConformerBlockModule::build(
     x = core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, y.tensor), x.shape, GGML_TYPE_F32);
 
     y = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.norm2);
-    y = LinearModule({config_.hidden_size, config_.intermediate_size, config_.use_bias}).build(ctx, y, weights.ffn2_fc1);
-    y = SiluModule().build(ctx, y);
-    y = LinearModule({config_.intermediate_size, config_.hidden_size, config_.use_bias}).build(ctx, y, weights.ffn2_fc2);
+    y = ffn.build(ctx, y, {weights.ffn2_fc1.weight, weights.ffn2_fc1.bias,
+        weights.ffn2_fc2.weight, weights.ffn2_fc2.bias});
     auto y_half = core::wrap_tensor(ggml_scale(ctx.ggml, y.tensor, 0.5f), y.shape, GGML_TYPE_F32);
     x = core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, y_half.tensor), x.shape, GGML_TYPE_F32);
 
@@ -401,9 +409,11 @@ core::TensorValue RelativeConformerBlockModule::build(
     const std::optional<core::TensorValue> & projected_pos_emb) const {
     auto x = input;
     x = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.ffn1_norm);
-    auto ff1 = LinearModule({config_.hidden_size, config_.intermediate_size, config_.use_bias}).build(ctx, x, weights.ffn1_fc1);
-    ff1 = SiluModule().build(ctx, ff1);
-    ff1 = LinearModule({config_.intermediate_size, config_.hidden_size, config_.use_bias}).build(ctx, ff1, weights.ffn1_fc2);
+    FeedForwardConfig ffn_config{config_.hidden_size, config_.intermediate_size, config_.use_bias};
+    ffn_config.activation = config_.ffn_activation;
+    const FeedForwardModule ffn(ffn_config);
+    auto ff1 = ffn.build(ctx, x, {weights.ffn1_fc1.weight, weights.ffn1_fc1.bias,
+        weights.ffn1_fc2.weight, weights.ffn1_fc2.bias});
     auto ff1_half = core::wrap_tensor(ggml_scale(ctx.ggml, ff1.tensor, 0.5f), ff1.shape, GGML_TYPE_F32);
     x = core::wrap_tensor(ggml_add(ctx.ggml, input.tensor, ff1_half.tensor), input.shape, GGML_TYPE_F32);
 
@@ -415,6 +425,8 @@ core::TensorValue RelativeConformerBlockModule::build(
         config_.left_context,
         config_.right_context,
         config_.cache_drop_size,
+        false,
+        config_.legacy_position_layout,
     }).build(ctx, y, pos_emb, weights.self_attention, attention_mask, query_keep_mask, projected_pos_emb);
     x = core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, y.tensor), x.shape, GGML_TYPE_F32);
 
@@ -422,9 +434,8 @@ core::TensorValue RelativeConformerBlockModule::build(
     x = core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, y.tensor), x.shape, GGML_TYPE_F32);
 
     y = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.norm2);
-    y = LinearModule({config_.hidden_size, config_.intermediate_size, config_.use_bias}).build(ctx, y, weights.ffn2_fc1);
-    y = SiluModule().build(ctx, y);
-    y = LinearModule({config_.intermediate_size, config_.hidden_size, config_.use_bias}).build(ctx, y, weights.ffn2_fc2);
+    y = ffn.build(ctx, y, {weights.ffn2_fc1.weight, weights.ffn2_fc1.bias,
+        weights.ffn2_fc2.weight, weights.ffn2_fc2.bias});
     auto y_half = core::wrap_tensor(ggml_scale(ctx.ggml, y.tensor, 0.5f), y.shape, GGML_TYPE_F32);
     x = core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, y_half.tensor), x.shape, GGML_TYPE_F32);
 
@@ -443,9 +454,11 @@ StreamingConformerBlockOutputs StreamingConformerBlockModule::build(
     const std::optional<core::TensorValue> &) const {
     auto x = input;
     x = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.ffn1_norm);
-    auto ff1 = LinearModule({config_.hidden_size, config_.intermediate_size, config_.use_bias}).build(ctx, x, weights.ffn1_fc1);
-    ff1 = SiluModule().build(ctx, ff1);
-    ff1 = LinearModule({config_.intermediate_size, config_.hidden_size, config_.use_bias}).build(ctx, ff1, weights.ffn1_fc2);
+    FeedForwardConfig ffn_config{config_.hidden_size, config_.intermediate_size, config_.use_bias};
+    ffn_config.activation = config_.ffn_activation;
+    const FeedForwardModule ffn(ffn_config);
+    auto ff1 = ffn.build(ctx, x, {weights.ffn1_fc1.weight, weights.ffn1_fc1.bias,
+        weights.ffn1_fc2.weight, weights.ffn1_fc2.bias});
     auto ff1_half = core::wrap_tensor(ggml_scale(ctx.ggml, ff1.tensor, 0.5f), ff1.shape, GGML_TYPE_F32);
     x = core::wrap_tensor(ggml_add(ctx.ggml, input.tensor, ff1_half.tensor), input.shape, GGML_TYPE_F32);
 
@@ -461,9 +474,8 @@ StreamingConformerBlockOutputs StreamingConformerBlockModule::build(
     x = core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, conv.output.tensor), x.shape, GGML_TYPE_F32);
 
     y = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.norm2);
-    y = LinearModule({config_.hidden_size, config_.intermediate_size, config_.use_bias}).build(ctx, y, weights.ffn2_fc1);
-    y = SiluModule().build(ctx, y);
-    y = LinearModule({config_.intermediate_size, config_.hidden_size, config_.use_bias}).build(ctx, y, weights.ffn2_fc2);
+    y = ffn.build(ctx, y, {weights.ffn2_fc1.weight, weights.ffn2_fc1.bias,
+        weights.ffn2_fc2.weight, weights.ffn2_fc2.bias});
     auto y_half = core::wrap_tensor(ggml_scale(ctx.ggml, y.tensor, 0.5f), y.shape, GGML_TYPE_F32);
     x = core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, y_half.tensor), x.shape, GGML_TYPE_F32);
     x = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.final_norm);
@@ -482,9 +494,11 @@ StreamingConformerBlockOutputs StreamingRelativeConformerBlockModule::build(
     const std::optional<core::TensorValue> & attention_mask) const {
     auto x = input;
     x = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.ffn1_norm);
-    auto ff1 = LinearModule({config_.hidden_size, config_.intermediate_size, config_.use_bias}).build(ctx, x, weights.ffn1_fc1);
-    ff1 = SiluModule().build(ctx, ff1);
-    ff1 = LinearModule({config_.intermediate_size, config_.hidden_size, config_.use_bias}).build(ctx, ff1, weights.ffn1_fc2);
+    FeedForwardConfig ffn_config{config_.hidden_size, config_.intermediate_size, config_.use_bias};
+    ffn_config.activation = config_.ffn_activation;
+    const FeedForwardModule ffn(ffn_config);
+    auto ff1 = ffn.build(ctx, x, {weights.ffn1_fc1.weight, weights.ffn1_fc1.bias,
+        weights.ffn1_fc2.weight, weights.ffn1_fc2.bias});
     auto ff1_half = core::wrap_tensor(ggml_scale(ctx.ggml, ff1.tensor, 0.5f), ff1.shape, GGML_TYPE_F32);
     x = core::wrap_tensor(ggml_add(ctx.ggml, input.tensor, ff1_half.tensor), input.shape, GGML_TYPE_F32);
 
@@ -514,9 +528,8 @@ StreamingConformerBlockOutputs StreamingRelativeConformerBlockModule::build(
     x = core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, conv.output.tensor), x.shape, GGML_TYPE_F32);
 
     y = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.norm2);
-    y = LinearModule({config_.hidden_size, config_.intermediate_size, config_.use_bias}).build(ctx, y, weights.ffn2_fc1);
-    y = SiluModule().build(ctx, y);
-    y = LinearModule({config_.intermediate_size, config_.hidden_size, config_.use_bias}).build(ctx, y, weights.ffn2_fc2);
+    y = ffn.build(ctx, y, {weights.ffn2_fc1.weight, weights.ffn2_fc1.bias,
+        weights.ffn2_fc2.weight, weights.ffn2_fc2.bias});
     auto y_half = core::wrap_tensor(ggml_scale(ctx.ggml, y.tensor, 0.5f), y.shape, GGML_TYPE_F32);
     x = core::wrap_tensor(ggml_add(ctx.ggml, x.tensor, y_half.tensor), x.shape, GGML_TYPE_F32);
     x = LayerNormModule({config_.hidden_size, config_.eps, true, true}).build(ctx, x, weights.final_norm);

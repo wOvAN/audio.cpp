@@ -1,5 +1,10 @@
 #include "engine/community_models/voxcpm1/session.h"
+#include "engine/models/voxcpm/prompt_audio.h"
+#include "engine/framework/runtime/language.h"
 
+#include "engine/framework/assets/weight_adapter.h"
+#include "engine/framework/io/filesystem.h"
+#include "engine/framework/io/json.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/model_spec/metadata.h"
 #include "engine/framework/model_spec/package.h"
@@ -10,9 +15,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,12 +33,130 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr int64_t kDefaultTextChunkSize = 2048;
 
+std::vector<float> trim_audio_silence_vad(const std::vector<float>& input,
+                                          int sample_rate) {
+    constexpr float max_silence_ms = 100.0f, top_db = 30.0f;
+    if (input.empty() || sample_rate <= 0) {
+        return input;
+    }
+
+    constexpr int kFrameLength = 2048;
+    constexpr int kHopLength = 512;
+    const float ref = *std::max_element(input.begin(), input.end(), [](float a, float b) {
+        return std::fabs(a) < std::fabs(b);
+    });
+    if (std::fabs(ref) <= 0.0f) {
+        return input;
+    }
+
+    const float threshold = std::fabs(ref) * std::pow(10.0f, -top_db / 20.0f);
+    const size_t n = input.size();
+    int first_voice_frame = -1;
+    int last_voice_frame = -1;
+
+    for (size_t idx = 0, frame = 0; idx < n; idx += kHopLength, ++frame) {
+        const size_t frame_end = std::min(idx + static_cast<size_t>(kFrameLength), n);
+        const size_t frame_size = frame_end - idx;
+        if (frame_size == 0) {
+            break;
+        }
+        double energy = 0.0;
+        for (size_t i = idx; i < frame_end; ++i) {
+            energy += static_cast<double>(input[i]) * static_cast<double>(input[i]);
+        }
+        const float rms = static_cast<float>(std::sqrt(energy / static_cast<double>(frame_size)));
+        if (rms >= threshold) {
+            if (first_voice_frame < 0) {
+                first_voice_frame = static_cast<int>(frame);
+            }
+            last_voice_frame = static_cast<int>(frame);
+        }
+        if (frame_end == n) {
+            break;
+        }
+    }
+
+    if (first_voice_frame < 0 || last_voice_frame < 0) {
+        return input;
+    }
+
+    const int max_silence_samples = std::max(0, static_cast<int>(std::lround(max_silence_ms * sample_rate / 1000.0f)));
+    const int start = std::max(0, first_voice_frame * kHopLength - max_silence_samples);
+    const int end = std::min(static_cast<int>(n),
+                             (last_voice_frame + 1) * kHopLength + (kFrameLength - kHopLength) + max_silence_samples);
+    if (start >= end) {
+        return input;
+    }
+    return std::vector<float>(input.begin() + start, input.begin() + end);
+}
+
 std::shared_ptr<const VoxCPM1Assets>
-require_assets(std::shared_ptr<const VoxCPM1Assets> assets) {
+require_assets(std::shared_ptr<const VoxCPM1Assets> assets,
+               const runtime::SessionOptions & options) {
   if (assets == nullptr) {
     throw std::runtime_error("VoxCPM1 session requires assets");
   }
-  return assets;
+  const auto path = runtime::find_option(options.options, {"voxcpm1.lora"});
+  if (!path || path->empty()) {
+    return assets;
+  }
+  const auto adapter_path = std::filesystem::u8path(*path);
+  auto file = adapter_path;
+  if (io::is_existing_directory(adapter_path)) {
+    const auto resolved = engine::assets::find_tensor_file(adapter_path, "lora_weights");
+    if (!resolved) throw std::runtime_error("VoxCPM1 lora_weights checkpoint is missing in " + adapter_path.string());
+    file = *resolved;
+  }
+  const auto config = io::json::parse_file(file.parent_path() / "lora_config.json");
+  const auto & lora = config.require("lora_config");
+  const auto rank = io::json::require_i64(lora, "r");
+  if (rank <= 0) {
+    throw std::runtime_error("VoxCPM1 LoRA rank must be positive");
+  }
+  engine::assets::WeightAdapterReadOptions read_options;
+  read_options.scale_override = io::json::require_f32(lora, "alpha") / static_cast<float>(rank);
+  read_options.strength = runtime::parse_finite_float_option(
+      options.options, {"voxcpm1.lora_scale"}).value_or(1.0F);
+  auto adapter = engine::assets::read_weight_adapter(file, read_options);
+  for (const auto & [name, update] : adapter.updates) {
+    const auto * factors = std::get_if<engine::assets::LowRankWeightUpdate>(&update.factors);
+    if (factors == nullptr || factors->r != rank) {
+      throw std::runtime_error("VoxCPM1 LoRA factors do not match lora_config.json: " + name);
+    }
+  }
+  engine::assets::WeightAdapterBindings bindings;
+  const std::regex layer_pattern(R"(((residual_lm|locenc|locdit)\.)?blk\.([0-9]+)\.(attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down)\.weight)");
+  const std::unordered_map<std::string, std::string> prefixes{
+      {"", "base_lm"}, {"residual_lm", "residual_lm"},
+      {"locenc", "feat_encoder.encoder"}, {"locdit", "feat_decoder.estimator.decoder"}};
+  const std::unordered_map<std::string, std::string> projections{
+      {"attn_q", "self_attn.q_proj"}, {"attn_k", "self_attn.k_proj"},
+      {"attn_v", "self_attn.v_proj"}, {"attn_output", "self_attn.o_proj"},
+      {"ffn_gate", "mlp.gate_proj"}, {"ffn_up", "mlp.up_proj"}, {"ffn_down", "mlp.down_proj"}};
+  for (const auto & tensor : assets->model_weights->tensors()) {
+    bindings.add(tensor.name, tensor.name);
+    std::smatch match;
+    if (std::regex_match(tensor.name, match, layer_pattern)) {
+      bindings.add(prefixes.at(match[2].str()) + ".layers." + match[3].str() + "." +
+          projections.at(match[4].str()), tensor.name);
+    }
+  }
+  for (const auto & entry : std::initializer_list<std::pair<const char *, const char *>>{
+           {"enc_to_lm_proj", "proj.enc_to_lm.weight"},
+           {"lm_to_dit_proj", "proj.lm_to_dit.weight"},
+           {"res_to_dit_proj", "proj.res_to_dit.weight"},
+           {"feat_encoder.in_proj", "locenc.in_proj.weight"},
+           {"feat_decoder.estimator.in_proj", "locdit.in_proj.weight"},
+           {"feat_decoder.estimator.cond_proj", "locdit.cond_proj.weight"},
+           {"feat_decoder.estimator.out_proj", "locdit.out_proj.weight"}}) {
+    bindings.add(entry.first, entry.second);
+  }
+  auto plan = engine::assets::bind_weight_adapter(
+      *assets->model_weights, std::move(adapter), bindings, engine::assets::WeightMergeMode::DeltaF32);
+  auto adapted = std::make_shared<VoxCPM1Assets>(*assets);
+  adapted->model_weights = engine::assets::make_weight_adapter_source(
+      assets->model_weights, std::move(plan), "voxcpm1.lora");
+  return adapted;
 }
 
 void reject_enabled_denoise(
@@ -116,7 +241,8 @@ void validate_session_options(
     if (key.rfind("voxcpm1.", 0) != 0) {
       continue;
     }
-    if (key == "voxcpm1.weight_context_mb" ||
+    if (key == "voxcpm1.lora" || key == "voxcpm1.lora_scale" ||
+        key == "voxcpm1.weight_context_mb" ||
         key == "voxcpm1.text_embedding_graph_context_mb" ||
         key == "voxcpm1.text_embedding_graph_arena_mb" ||
         key == "voxcpm1.lm_step_graph_context_mb" ||
@@ -132,6 +258,10 @@ void validate_session_options(
         key == "voxcpm1.audiovae_graph_arena_mb" ||
         key == "voxcpm1.audiovae_encoder_graph_context_mb" ||
         key == "voxcpm1.audiovae_encoder_graph_arena_mb" ||
+        key == "voxcpm1.vae_tile_frames" ||
+        key == "voxcpm1.vae_tile_overlap_frames" ||
+        key == "voxcpm1.vae_encode_tile_frames" ||
+        key == "voxcpm1.vae_encode_tile_overlap_frames" ||
         key == "voxcpm1.audiovae_latent_capacity" ||
         key == "voxcpm1.audiovae_encoder_sample_capacity" ||
         key == "voxcpm1.weight_type" ||
@@ -156,20 +286,6 @@ int64_t product(const std::vector<int64_t> &values) {
   return out;
 }
 
-std::optional<std::string> extract_request_language(const runtime::TaskRequest &request) {
-  if (request.text_input.has_value() && !request.text_input->language.empty()) {
-    return request.text_input->language;
-  }
-  if (request.voice.has_value() && request.voice->style.has_value() &&
-      request.voice->style->language.has_value()) {
-    return request.voice->style->language;
-  }
-  if (const auto lang = runtime::find_option(request.options, {"language", "lang"})) {
-    return *lang;
-  }
-  return std::nullopt;
-}
-
 } // namespace
 
 bool VoxCPM1SessionBase::EncodedPromptCacheKeyEqual::operator()(
@@ -184,7 +300,7 @@ VoxCPM1SessionBase::VoxCPM1SessionBase(runtime::TaskSpec task,
                                        runtime::SessionOptions options,
                                        std::shared_ptr<const VoxCPM1Assets> assets)
     : RuntimeSessionBase(options), task_(task),
-      assets_(require_assets(std::move(assets))),
+      assets_(require_assets(std::move(assets), options)),
       encoded_prompt_cache_(prompt_cache_slots_from_options(options.options)) {
   if (task_.mode != runtime::RunMode::Offline &&
       task_.mode != runtime::RunMode::Streaming) {
@@ -228,25 +344,35 @@ VoxCPM1SessionBase::VoxCPM1SessionBase(runtime::TaskSpec task,
       options.options, {"voxcpm1.dit_graph_arena_mb", "voxcpm1.dit_graph_context_mb"},
       generator_config_.dit_graph_context_bytes);
   generator_config_.prompt_cache_slots = encoded_prompt_cache_.capacity();
-  decoder_config_.weight_context_bytes = runtime::parse_size_mb_option(
+  codecs::DacAutoencoderOptions codec;
+  codec.trace_name = "voxcpm1.audiovae";
+  codec.frame_alignment = assets_->config.patch_size;
+  codec.tile_frames = runtime::parse_i64_option(options.options, {"voxcpm1.vae_tile_frames"}).value_or(0);
+  codec.tile_overlap_frames = runtime::parse_i64_option(
+      options.options, {"voxcpm1.vae_tile_overlap_frames"});
+  codec.encode_tile_frames = runtime::parse_i64_option(
+      options.options, {"voxcpm1.vae_encode_tile_frames"}).value_or(0);
+  codec.encode_tile_overlap_frames = runtime::parse_i64_option(
+      options.options, {"voxcpm1.vae_encode_tile_overlap_frames"});
+  codec.weight_context_bytes = runtime::parse_size_mb_option(
       options.options, {"voxcpm1.audiovae_weight_context_mb"},
-      decoder_config_.weight_context_bytes);
-  decoder_config_.graph_context_bytes = runtime::parse_size_mb_option(
+      codec.weight_context_bytes);
+  codec.graph_context_bytes = runtime::parse_size_mb_option(
       options.options, {"voxcpm1.audiovae_graph_arena_mb", "voxcpm1.audiovae_graph_context_mb"},
-      decoder_config_.graph_context_bytes);
-  decoder_config_.encoder_graph_context_bytes = runtime::parse_size_mb_option(
+      codec.graph_context_bytes);
+  codec.encoder_graph_context_bytes = runtime::parse_size_mb_option(
       options.options, {"voxcpm1.audiovae_encoder_graph_arena_mb", "voxcpm1.audiovae_encoder_graph_context_mb"},
-      decoder_config_.encoder_graph_context_bytes);
-  decoder_config_.latent_frame_capacity = runtime::parse_positive_i64_option(
+      codec.encoder_graph_context_bytes);
+  codec.latent_frame_capacity = runtime::parse_positive_i64_option(
       options.options, {"voxcpm1.audiovae_latent_capacity"},
-      decoder_config_.latent_frame_capacity);
-  decoder_config_.encoder_sample_capacity = runtime::parse_positive_i64_option(
+      codec.latent_frame_capacity);
+  codec.encoder_sample_capacity = runtime::parse_positive_i64_option(
       options.options, {"voxcpm1.audiovae_encoder_sample_capacity"},
-      decoder_config_.encoder_sample_capacity);
+      codec.encoder_sample_capacity);
   parse_weight_type(options.options, "voxcpm1.weight_type",
                     generator_config_.weight_storage_type);
   parse_weight_type(options.options, "voxcpm1.audiovae_weight_type",
-                    decoder_config_.weight_storage_type);
+                    codec.weight_storage_type);
   if (const auto mem_saver =
           runtime::find_option(options.options, {"voxcpm1.mem_saver"})) {
     generator_config_.mem_saver =
@@ -255,8 +381,12 @@ VoxCPM1SessionBase::VoxCPM1SessionBase(runtime::TaskSpec task,
 
   generator_ = std::make_unique<VoxCPM1FeatureGeneratorRuntime>(
       assets_, execution_context(), generator_config_);
-  decoder_ = std::make_unique<VoxCPM1AudioVAEDecoderRuntime>(
-      assets_, execution_context(), decoder_config_);
+  // The pre-folded checkpoint historically materializes native VAE weights in F32.
+  if (codec.weight_storage_type == assets::TensorStorageType::Native)
+    codec.weight_storage_type = assets::TensorStorageType::F32;
+  if (!codec.latent_frame_capacity && !codec.tile_frames) codec.latent_frame_capacity = codec.frame_alignment;
+  decoder_ = std::make_unique<codecs::DacAutoencoderRuntime>(
+      *assets_->audiovae_weights, execution_context(), assets_->config.audio_vae, codec);
 }
 
 VoxCPM1SessionBase::~VoxCPM1SessionBase() = default;
@@ -290,9 +420,8 @@ runtime::TaskResult VoxCPM1SessionBase::run_offline_request(const runtime::TaskR
       release_guard(this, release_runtime_memory);
 
   const auto wall_start = Clock::now();
-  // Traditional -> Simplified conversion (OpenCC TSCharacters) unless language is Cantonese/Yue.
-  // Mirrors audio8_tts fix: keep Traditional only for yue/cantonese/zh-HK/zh-MO.
-  const auto language = extract_request_language(request);
+  // Apply the shared language-aware Chinese-script normalization policy.
+  const auto language = runtime::script_language(request);
   auto maybe_convert = [&](std::string_view text) -> std::string {
     return engine::text::maybe_convert_traditional_to_simplified_opt(text, language);
   };
@@ -350,8 +479,8 @@ runtime::TaskResult VoxCPM1SessionBase::run_offline_request(const runtime::TaskR
     }
 
     const auto decoder_start = Clock::now();
-    auto audio = decoder_->decode_features(generated.decode_features,
-                                           generated.decode_patches);
+    auto audio = decoder_->decode(generated.decode_features,
+                                  generated.decode_patches * assets_->config.patch_size);
     if (generated.decode_trim_patches > 0) {
       const int64_t trim_samples =
           generated.decode_trim_patches * assets_->config.patch_size *
@@ -392,11 +521,6 @@ VoxCPM1SessionBase::run_streaming_request(
         "VoxCPM1 run_streaming requires a streaming session");
   }
   validate_request(request);
-  // Declared before release_guard on purpose: the decoder's streaming graph is
-  // built against this state's tensors, and release_guard drops that graph via
-  // decoder_->release_runtime_memory(). Reverse destruction order then frees
-  // the graph before the state it points into, on return and on exceptions.
-  AudioVAEStreamingDecodeState streaming_state;
   auto release_runtime_memory = [this](VoxCPM1SessionBase *self) {
     if (self != nullptr) {
       self->release_request_runtime_memory();
@@ -406,7 +530,7 @@ VoxCPM1SessionBase::run_streaming_request(
       release_guard(this, release_runtime_memory);
 
   const auto wall_start = Clock::now();
-  const auto language = extract_request_language(request);
+  const auto language = runtime::script_language(request);
   auto maybe_convert = [&](std::string_view text) -> std::string {
     return engine::text::maybe_convert_traditional_to_simplified_opt(text, language);
   };
@@ -439,19 +563,16 @@ VoxCPM1SessionBase::run_streaming_request(
 
   // Carry AudioVAE decoder convolution state across streamed patches so the
   // boundary between consecutive chunks stays continuous instead of resetting.
-  bool use_streaming_decode = decoder_->supports_streaming_decode();
-  if (use_streaming_decode) {
-    use_streaming_decode =
-        decoder_->initialize_streaming_decode_state(streaming_state);
-  }
+  const auto backend = execution_context().backend_type();
+  const bool use_streaming_decode = backend == core::BackendType::Cpu || backend == core::BackendType::Cuda ||
+                                    backend == core::BackendType::Hip || backend == core::BackendType::Vulkan;
+  if (use_streaming_decode) decoder_->reset_stream();
 
   auto emit_chunk = [&](const VoxCPM1StreamingChunk &chunk) {
     const auto decoder_start = Clock::now();
     auto audio = use_streaming_decode
-        ? decoder_->decode_streaming_step(chunk.decode_features,
-                                          streaming_state)
-        : decoder_->decode_features(chunk.decode_features,
-                                    chunk.decode_patches);
+        ? decoder_->decode_step(chunk.decode_features)
+        : decoder_->decode(chunk.decode_features, chunk.decode_patches * assets_->config.patch_size);
     decoder_ms += engine::debug::elapsed_ms(decoder_start, Clock::now());
     if (emitted_chunks == 0) {
       merged.sample_rate = audio.sample_rate;
@@ -508,7 +629,7 @@ void VoxCPM1SessionBase::release_request_runtime_memory() {
   // dropped so a long-lived server session returns to baseline VRAM and
   // reallocates fresh buffers sized to the next request.
   generator_->release_text_length_memory();
-  decoder_->release_runtime_memory();
+  decoder_->release_runtime_graphs();
   if (generator_config_.mem_saver) {
     // mem_saver additionally drops the fixed-size generator graphs so the
     // session idles at weight-only VRAM.
@@ -553,8 +674,8 @@ const VoxCPM1EncodedPrompt *VoxCPM1SessionBase::encoded_prompt_for_request(
 
   const auto encode_start = Clock::now();
   EncodedPromptCacheEntry entry;
-  entry.encoded = decoder_->encode_prompt_audio(
-      effective_prompt_audio, prompt_text, effective_reference_audio);
+  entry.encoded = models::voxcpm::encode_prompt(*decoder_, assets_->config.audio_vae, assets_->config.patch_size,
+      effective_prompt_audio, prompt_text, effective_reference_audio, trim_audio_silence_vad);
   const double encode_ms = engine::debug::elapsed_ms(encode_start);
   if (encoded_prompt_cache_.capacity() == 0) {
     uncached_encoded_prompt_ = std::move(entry);
@@ -664,34 +785,34 @@ VoxCPM1GenerationOptions VoxCPM1SessionBase::generation_options_from_request(
                             "cfm_noise_file"})
           .value_or("");
   if (options.min_tokens < 0) {
-    throw std::runtime_error("VoxCPM1 min_tokens must be non-negative");
+    throw runtime::InvalidRequestError("VoxCPM1 min_tokens must be non-negative");
   }
   if (options.max_tokens < 0) {
-    throw std::runtime_error("VoxCPM1 max_tokens must be non-negative");
+    throw runtime::InvalidRequestError("VoxCPM1 max_tokens must be non-negative");
   }
   if (options.max_tokens == 0) {
     options.max_tokens = assets_->config.max_length;
   }
   if (options.min_tokens > options.max_tokens) {
-    throw std::runtime_error("VoxCPM1 min_tokens must not exceed max_tokens");
+    throw runtime::InvalidRequestError("VoxCPM1 min_tokens must not exceed max_tokens");
   }
   if (options.max_tokens > assets_->config.max_length) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "VoxCPM1 max_tokens exceeds model config max_length");
   }
   if (options.num_inference_steps <= 0) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "VoxCPM1 num_inference_steps must be positive");
   }
   if (options.guidance_scale < 0.0F) {
-    throw std::runtime_error("VoxCPM1 guidance_scale must be non-negative");
+    throw runtime::InvalidRequestError("VoxCPM1 guidance_scale must be non-negative");
   }
   if (options.retry_badcase_max_times <= 0) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "VoxCPM1 retry_badcase_max_times must be positive");
   }
   if (options.retry_badcase_ratio_threshold <= 0.0F) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "VoxCPM1 retry_badcase_ratio_threshold must be positive");
   }
   reject_enabled_denoise(request.options,
@@ -714,8 +835,13 @@ void VoxCPM1SessionBase::validate_request(
   }
   if (request.voice.has_value()) {
     if (request.voice->style.has_value()) {
-      throw std::runtime_error(
-          "VoxCPM1 C++ session does not consume style conditions");
+      const auto &style = *request.voice->style;
+      if (style.language.has_value() || style.emotion.has_value() ||
+          style.pitch_shift.has_value() || style.energy_scale.has_value() ||
+          !style.tags.empty()) {
+        throw std::runtime_error(
+            "VoxCPM1 C++ session does not consume style conditions");
+      }
     }
     if (request.voice->speaker.has_value()) {
       const auto &speaker = *request.voice->speaker;
@@ -878,6 +1004,8 @@ runtime::ModelCliInterface cli_v1(const VoxCPM1Assets &) {
       {"text_chunk_size", "int", "Maximum characters per offline text chunk; must be positive. Does not control streaming chunk cadence. Default: 2048.", false, "2048", "1"},
   };
   out.session_options = {
+      {"voxcpm1.lora", "path", "Native LoRA directory or checkpoint file with adjacent lora_config.json; merged into generator weights at session creation.", false},
+      {"voxcpm1.lora_scale", "float", "Multiplier for the adapter's configured alpha/r scaling; default 1.", false, "1"},
       {"voxcpm1.mem_saver", "bool", "Use tighter graph workspaces and release request runtime graphs; default false.", false, "false"},
       {"voxcpm1.prompt_cache_slots", "int", "Prompt and prompt-audio embedding cache slots; default 1.", false, "1"},
       {"voxcpm1.weight_type", "native|f32|f16|bf16|q8_0", "Model weight storage type.", false, "native"},
@@ -891,6 +1019,10 @@ runtime::ModelCliInterface cli_v1(const VoxCPM1Assets &) {
       {"voxcpm1.audiovae_weight_context_mb", "int", "AudioVAE weight graph context size in MB.", false},
       {"voxcpm1.audiovae_graph_arena_mb", "int", "AudioVAE decoder host graph-metadata arena size in MiB, not device workspace.", false},
       {"voxcpm1.audiovae_encoder_graph_arena_mb", "int", "AudioVAE encoder host graph-metadata arena size in MiB, not device workspace.", false},
+      {"voxcpm1.vae_tile_frames", "int", "Maximum new latent frames per decoder tile. Context is added automatically. Zero disables tiling.", false, "0", "0"},
+      {"voxcpm1.vae_tile_overlap_frames", "int", "Decoder context in latent frames per required side. Omit for the convolution minimum. Requires positive vae_tile_frames.", false, std::nullopt, "0"},
+      {"voxcpm1.vae_encode_tile_frames", "int", "Latent frames per prompt or reference tile. Tiling can reduce encoder memory but may change speech and duration even with the same seed. Keep 0 for untiled results.", false, "0", "0"},
+      {"voxcpm1.vae_encode_tile_overlap_frames", "int", "Left context in latent frames. Omit for the convolution minimum. Requires positive vae_encode_tile_frames.", false, std::nullopt, "0"},
       {"voxcpm1.audiovae_latent_capacity", "int", "AudioVAE decoder latent frame capacity.", false},
       {"voxcpm1.audiovae_encoder_sample_capacity", "int", "AudioVAE encoder sample capacity.", false},
   };

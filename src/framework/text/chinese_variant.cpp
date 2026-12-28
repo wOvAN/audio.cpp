@@ -1,6 +1,6 @@
 #include "engine/framework/text/chinese_variant.h"
 
-#include "engine/framework/text/utf8.h"
+#include "engine/framework/io/text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -14,15 +14,6 @@
 
 namespace engine::text {
 namespace {
-
-std::string to_lower_ascii(std::string_view value) {
-    std::string out;
-    out.reserve(value.size());
-    for (char ch : value) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
-    return out;
-}
 
 std::string trim_ascii(std::string_view value) {
     size_t start = 0;
@@ -109,7 +100,7 @@ std::string encode_utf8_codepoints(const std::vector<uint32_t> & cps) {
 }  // namespace
 
 bool is_cantonese_language(std::string_view language) noexcept {
-    std::string lang = to_lower_ascii(trim_ascii(language));
+    std::string lang = engine::io::lowercase_ascii(trim_ascii(language));
     if (lang.empty() || lang == "auto") {
         return false;
     }
@@ -178,6 +169,22 @@ std::string maybe_convert_traditional_to_simplified(
     if (is_cantonese_language(language)) {
         // Keep Traditional for Cantonese
         return std::string(text);
+    }
+    const auto hint = engine::io::lowercase_ascii(trim_ascii(language));
+    const bool automatic = hint.empty() || hint == "auto" || hint == "none";
+    const auto primary = hint.substr(0, hint.find_first_of("-_"));
+    if (!automatic && primary != "zh" && primary != "cmn" && primary != "zho" && primary != "chi" &&
+        hint != "chinese" && hint != "mandarin" && hint != "中文" && hint != "汉语" && hint != "漢語" &&
+        hint != "普通话" && hint != "普通話") {
+        return std::string(text);
+    }
+    if (automatic) {
+        for (const auto cp : decode_utf8_strict(text, "chinese variant text")) {
+            if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) ||
+                (cp >= 0xFF66 && cp <= 0xFF9F) || (cp >= 0x1B000 && cp <= 0x1B16F)) {
+                return std::string(text);
+            }
+        }
     }
     return convert_traditional_to_simplified(text);
 }

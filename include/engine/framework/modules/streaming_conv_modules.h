@@ -30,15 +30,26 @@ public:
         const core::TensorValue & input,
         const DepthwiseConv1dWeights & weights) const;
 
+    // Unpadded unit-stride F32 convolution of [1, frames, channels].
+    // Keeps the ordered-tap/SSM lowering instead of converting to channel-first.
+    core::TensorValue build_time_major(
+        core::ModuleBuildContext & ctx,
+        const core::TensorValue & input,
+        const DepthwiseConv1dWeights & weights) const;
+
 private:
     DepthwiseConv1dConfig config_;
 };
+
+enum class PointwiseConv1dImpl { Conv1d, Linear };
 
 struct PointwiseConv1dConfig {
     int64_t in_channels = 0;
     int64_t out_channels = 0;
     bool use_bias = true;
-    bool quant = false;
+    PointwiseConv1dImpl impl = PointwiseConv1dImpl::Conv1d;
+    // Activation layout is preserved. Linear accepts [out, in] and [out, in, 1] weights.
+    Conv1dLayout layout = Conv1dLayout::ChannelsFirst;
 };
 
 using PointwiseConv1dWeights = Conv1dWeights;

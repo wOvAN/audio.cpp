@@ -52,7 +52,7 @@ SopranoGenerationOptions request_generation_options(const runtime::TaskRequest &
     }
     if (const auto value = runtime::parse_finite_float_option(request.options, {"temperature"})) {
         if (*value <= 0.0F) {
-            throw std::runtime_error("Soprano temperature must be positive");
+            throw runtime::InvalidRequestError("Soprano temperature must be positive");
         }
         out.temperature = *value;
     }
@@ -73,7 +73,7 @@ SopranoGenerationOptions request_generation_options(const runtime::TaskRequest &
         out.seed = runtime::random_u64_seed();
     }
     if (out.max_new_tokens < 1) {
-        throw std::runtime_error("Soprano max_tokens must be positive");
+        throw runtime::InvalidRequestError("Soprano max_tokens must be positive");
     }
     return out;
 }
@@ -162,6 +162,7 @@ void SopranoTTSOfflineSession::prepare(const runtime::SessionPreparationRequest 
 
 
 runtime::TaskResult SopranoTTSOfflineSession::run(const runtime::TaskRequest & request) {
+    const auto wall_start = std::chrono::steady_clock::now();
     require_prepared("Soprano run");
     if (task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("Soprano run requires an offline session");
@@ -171,6 +172,7 @@ runtime::TaskResult SopranoTTSOfflineSession::run(const runtime::TaskRequest & r
 
     runtime::TaskResult result;
     result.audio_output = audio;
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return result;
 }
 
@@ -221,6 +223,7 @@ runtime::StreamingPolicy SopranoTTSOfflineSession::streaming_policy() const {
     return policy;
 }
 void SopranoTTSOfflineSession::start_stream(const runtime::TaskRequest & request) {
+    stream_wall_start_ = std::chrono::steady_clock::now();
     require_prepared("Soprano start_stream");
     runtime::validate_spec_backed_request_options(request.options, *contract_, "Soprano");
     if (task_.mode != runtime::RunMode::Streaming) {
@@ -262,14 +265,8 @@ std::optional<runtime::StreamEvent> SopranoTTSOfflineSession::next_stream_event(
         {},
     });
     streaming_chunks_.push_back(std::move(audio));
-    if (stream_sink_) {
-        stream_sink_(event);
-    }
     ++streaming_index_;
     return event;
-}
-void SopranoTTSOfflineSession::set_stream_event_sink(runtime::StreamEventCallback sink) {
-    stream_sink_ = std::move(sink);
 }
 runtime::TaskResult SopranoTTSOfflineSession::finish_stream() {
     if (!streaming_started_) {
@@ -286,6 +283,7 @@ runtime::TaskResult SopranoTTSOfflineSession::finish_stream() {
     }
     result.audio_output = std::move(merged);
     reset();
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(stream_wall_start_));
     return result;
 }
 void SopranoTTSOfflineSession::reset() {

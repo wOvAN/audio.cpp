@@ -24,7 +24,7 @@ audio.cpp. It ships as two loose GGUF files (T3 and S3Gen) with a flat dot-separ
 namespace and abbreviated S3Gen tensor names that don't match this codebase's own naming.
 
 Rather than teach the runtime a compatibility layer for that third-party layout,
-[`tools/community_models/chatterbox_turbo/repack_chatterbox_turbo_gguf.py`](../../tools/community_models/chatterbox_turbo/repack_chatterbox_turbo_gguf.py)
+[`tools/gguf/chatterbox_turbo_repack.py`](../../tools/gguf/chatterbox_turbo_repack.py)
 repacks it offline into one self-contained, audio.cpp-native GGUF:
 
 - T3 and built-in-conditional tensors are moved from the upstream flat `t3.`/`conds.` dot
@@ -58,7 +58,7 @@ hf download cstr/chatterbox-turbo-GGUF \
 
 # 3. Repack
 pip install gguf numpy safetensors
-python3 tools/community_models/chatterbox_turbo/repack_chatterbox_turbo_gguf.py \
+python3 tools/gguf/chatterbox_turbo_repack.py \
     --t3-source /tmp/chatterbox-turbo-src/chatterbox-turbo-t3-q8_0.gguf \
     --s3gen-source /tmp/chatterbox-turbo-src/chatterbox-turbo-s3gen-q8_0.gguf \
     --output models/Chatterbox-Turbo-GGUF/chatterbox-turbo-q8_0.gguf \
@@ -67,7 +67,7 @@ python3 tools/community_models/chatterbox_turbo/repack_chatterbox_turbo_gguf.py 
 
 Verify with `build/debug/bin/audiocpp_gguf --inspect models/Chatterbox-Turbo-GGUF/chatterbox-turbo-q8_0.gguf` (expect `embedded_sidecars=true`, `embedded_model_spec=true`, and `t3`/`conds`/`s3gen` namespaces).
 
-## Usage
+## Quick Start
 
 ```bash
 audiocpp_cli --task tts --family chatterbox_turbo \
@@ -75,8 +75,19 @@ audiocpp_cli --task tts --family chatterbox_turbo \
     --backend cuda --text "Hello from Chatterbox Turbo." --out out.wav
 ```
 
-See the [Chatterbox Turbo section in docs/tts.md](../tts.md#chatterbox-turbo) for the full option
-table.
+## Request Options (use with `--request-option`)
+
+| Option | Default | Meaning |
+|---|---|---|
+| `max_tokens` | `1000` | Maximum generated tokens; legacy max_new_tokens remains accepted. |
+| `temperature` | `0.8` | T3 sampling temperature. |
+| `top_p` | `0.95` | T3 nucleus sampling cutoff. |
+| `top_k` | `1000` | T3 top-k sampling limit. |
+| `repetition_penalty` | `1.2` | T3 token repetition penalty. |
+| `seed` | `0` | Generation seed. |
+| `text_chunk_size` | `128` | Maximum characters per text chunk; must be positive. |
+
+Use the built-in English voice. Custom voice references are unsupported.
 
 ## Checkpoints
 

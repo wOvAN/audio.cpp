@@ -29,6 +29,7 @@ struct SenseAsrTranscriptionOptions {
   std::string language = "auto";
   bool enable_itn = true;
   bool keep_tags = false;
+  bool return_timestamps = false;
 };
 
 } // namespace engine::community_models::sense_asr

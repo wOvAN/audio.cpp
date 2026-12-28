@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/core/module.h"
+#include "engine/framework/modules/conv_modules.h"
 
 #include <optional>
 
@@ -10,6 +11,9 @@ enum class GeluApproximation {
     ExactErf,
     Tanh,
     Quick,
+    // Vectorized erf on the CPU backend, the only backend with a kernel for it:
+    // faster than ExactErf, last bits can differ. Opt-in per model.
+    ApproxErf,
 };
 
 struct GeluConfig {
@@ -99,11 +103,22 @@ private:
     GeluConfig config_;
 };
 
-class SiluModule {
+class GegluModule {
 public:
     const core::ModuleSchema & schema() const noexcept;
     core::TensorValue build(core::ModuleBuildContext & ctx, const core::TensorValue & input) const;
     static const core::ModuleSchema & static_schema() noexcept;
+};
+
+class SiluModule {
+public:
+    SiluModule() = default;
+    explicit SiluModule(bool preserve_input_type) : preserve_input_type_(preserve_input_type) {}
+    const core::ModuleSchema & schema() const noexcept;
+    core::TensorValue build(core::ModuleBuildContext & ctx, const core::TensorValue & input) const;
+    static const core::ModuleSchema & static_schema() noexcept;
+private:
+    bool preserve_input_type_ = false;
 };
 
 class SeluModule {
@@ -163,7 +178,7 @@ struct Snake1dConfig {
 
 struct Snake1dWeights {
     core::TensorValue alpha;
-    std::optional<core::TensorValue> inverse_alpha;
+    std::optional<core::TensorValue> inverse_alpha{};
 };
 
 class Snake1dModule {
@@ -176,6 +191,15 @@ public:
         core::ModuleBuildContext & ctx,
         const core::TensorValue & input,
         const Snake1dWeights & weights) const;
+    // ChannelsLast uses [batch, frames, channels] activations. allow_fused_metal
+    // opts into GGML_OP_SNAKE_1D on Metal when the inputs are eligible; false
+    // keeps the unfused graph on every backend.
+    core::TensorValue build(
+        core::ModuleBuildContext & ctx,
+        const core::TensorValue & input,
+        const Snake1dWeights & weights,
+        Conv1dLayout layout,
+        bool allow_fused_metal = false) const;
     static const core::ModuleSchema & static_schema() noexcept;
 
 private:

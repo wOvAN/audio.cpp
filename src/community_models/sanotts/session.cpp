@@ -1,8 +1,11 @@
 #include "engine/community_models/sanotts/session.h"
+#include "engine/community_models/piper_tts/language.h"
 
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
+
+#include "word_timestamps.h"
 
 #include <algorithm>
 #include <cmath>
@@ -60,7 +63,7 @@ int64_t chunk_size_from_request(const runtime::TaskRequest & request) {
         {"text_chunk_size", "chunk_size"});
     const int64_t chunk_size = value.value_or(280);
     if (chunk_size <= 0) {
-        throw std::runtime_error("sanoTTS text_chunk_size must be positive");
+        throw runtime::InvalidRequestError("sanoTTS text_chunk_size must be positive");
     }
     return chunk_size;
 }
@@ -70,7 +73,7 @@ void validate_chunk_mode(const runtime::TaskRequest & request) {
             request.options,
             {"text_chunk_mode", "chunk_mode"})) {
         if (*value != "word_budget" && *value != "default") {
-            throw std::runtime_error("sanoTTS text_chunk_mode must be word_budget");
+            throw runtime::InvalidRequestError("sanoTTS text_chunk_mode must be word_budget");
         }
     }
 }
@@ -89,27 +92,66 @@ RequestOptions parse_request_options(const runtime::TaskRequest & request) {
         out.speaking_rate = *legacy_rate;
     }
     if (out.speaking_rate < 0.5F || out.speaking_rate > 2.0F) {
-        throw std::runtime_error("sanoTTS speaking_rate must be between 0.5 and 2.0");
+        throw runtime::InvalidRequestError("sanoTTS speaking_rate must be between 0.5 and 2.0");
     }
     if (speed) {
         if (*speed < 0.5F || *speed > 2.0F) {
-            throw std::runtime_error("sanoTTS speed must be between 0.5 and 2.0");
+            throw runtime::InvalidRequestError("sanoTTS speed must be between 0.5 and 2.0");
         }
         // Keep duration rounding and clamping in the existing decoder path.
         const float duration_scale = 1.0F / *speed;
         if (legacy_rate && *legacy_rate != duration_scale) {
-            throw std::runtime_error("sanoTTS speed and speaking_rate must be reciprocals when both are supplied");
+            throw runtime::InvalidRequestError("sanoTTS speed and speaking_rate must be reciprocals when both are supplied");
         }
         out.speaking_rate = duration_scale;
     }
     if (const auto value = runtime::parse_i64_option(request.options, {"seed"})) {
         if (*value < 0) {
-            throw std::runtime_error("sanoTTS seed must not be negative");
+            throw runtime::InvalidRequestError("sanoTTS seed must not be negative");
         }
         out.seed = static_cast<uint64_t>(*value);
         out.seed_from_text = *value == 0;
     }
     return out;
+}
+
+bool request_return_timestamps(const runtime::TaskRequest & request) {
+    if (const auto value = runtime::find_option(request.options, {"return_timestamps"})) {
+        return runtime::parse_bool_option(*value, "return_timestamps");
+    }
+    return false;
+}
+
+// Word spans for one chunk (see word_timestamps.h). Token t covers frames
+// [sum(d[<t]), sum(d[<=t])); the iSTFT output drops hop/2 samples at the
+// front, so a frame boundary f sits at f*hop - hop/2.
+void append_word_timestamps(
+    std::vector<runtime::WordTimestamp> & out,
+    const std::string & text,
+    const std::vector<int32_t> & token_ids,
+    const std::vector<int64_t> & token_frames,
+    const word_timestamps::WordPhonemizer & phonemize_word,
+    int64_t hop_length,
+    int64_t offset_samples,
+    int64_t chunk_samples) {
+    const auto to_sample = [&](int64_t frame) {
+        const int64_t local = std::clamp<int64_t>(
+            frame * hop_length - hop_length / 2, 0, chunk_samples);
+        return offset_samples + local;
+    };
+    const auto groups = word_timestamps::phoneme_word_ranges(
+        token_ids,
+        token_frames,
+        [](int32_t id) { return SanoTtsFrontend::symbol_for_id(id); });
+    for (const auto & labeled : word_timestamps::label_ranges(
+             groups, word_timestamps::text_words(text), phonemize_word)) {
+        runtime::WordTimestamp stamp;
+        stamp.span.start_sample = to_sample(labeled.frames.start);
+        stamp.span.end_sample = to_sample(labeled.frames.end);
+        stamp.word = labeled.label;
+        stamp.confidence = 1.0F;
+        out.push_back(std::move(stamp));
+    }
 }
 
 void append_pause(runtime::AudioBuffer & output, double seconds) {
@@ -143,21 +185,36 @@ SanoTtsSession::SanoTtsSession(
         {{"decoder", "default",
           {{"default", {options.backend.type}, {}, {}},
            {"ggml", {options.backend.type}, {}, {}},
-           {"neon", {core::BackendType::Cpu}, {}, {}}}}});
+           {"native", {core::BackendType::Cpu}, {}, {}},
+           {"neon", {core::BackendType::Cpu}, {}, {}}}},
+         {"istft", "default",
+          {{"default", {options.backend.type}, {}, {}},
+           {"host", {options.backend.type}, {}, {}},
+           {"native", {options.backend.type}, {}, {}},
+           {"neon", {options.backend.type}, {}, {}}}}});
     const auto & decoder_plan = exec_plan.at("decoder");
     const auto cpu_decoder = decoder_plan.impl == "neon" ? SanoTtsCpuDecoder::Neon
+        : decoder_plan.impl == "native" ? SanoTtsCpuDecoder::Native
         : decoder_plan.impl == "ggml" ? SanoTtsCpuDecoder::Ggml
         : SanoTtsCpuDecoder::Auto;
+    const auto & istft_plan = exec_plan.at("istft");
+    const auto istft = istft_plan.impl == "neon" ? SanoTtsIstft::Neon
+        : istft_plan.impl == "native" ? SanoTtsIstft::Native
+        : istft_plan.impl == "host" ? SanoTtsIstft::Host
+        : SanoTtsIstft::Auto;
     if (assets_->graph == SanoTtsGraph::Nano) {
         frontend_ = std::make_unique<SanoTtsFrontend>(
             session_path(options, "sanotts.espeak_library_path"),
             session_path(options, "sanotts.espeak_data_path"),
             assets_->config.duration_max_tokens);
         runtime_ = std::make_unique<SanoTtsNativeRuntime>(
-            assets_, options.backend, cpu_decoder);
+            assets_, options.backend, cpu_decoder, istft);
     } else {
-        if (decoder_plan.impl == "neon") {
-            throw std::runtime_error("sanotts.exec_plan.decoder: NEON requires a Nano-lineage model");
+        if (decoder_plan.impl == "neon" || decoder_plan.impl == "native") {
+            throw std::runtime_error("sanotts.exec_plan.decoder: " + decoder_plan.impl + " requires a Nano-lineage model");
+        }
+        if (istft_plan.impl == "neon" || istft_plan.impl == "native") {
+            throw std::runtime_error("sanotts.exec_plan.istft: " + istft_plan.impl + " requires a Nano-lineage model");
         }
         piper_frontend_ = std::make_unique<SanoTtsPiperFrontend>(
             session_path(options, "sanotts.espeak_library_path"),
@@ -190,11 +247,7 @@ runtime::TaskResult SanoTtsSession::run(const runtime::TaskRequest & request) {
     }
     const std::string voice_language =
         assets_->graph == SanoTtsGraph::Nano ? "en" : assets_->piper.language;
-    if (!request.text_input->language.empty() &&
-        request.text_input->language != voice_language &&
-        !(voice_language == "en" &&
-          (request.text_input->language == "en-us" ||
-           request.text_input->language == "English"))) {
+    if (!piper_tts::accepts_language(voice_language, request.text_input->language)) {
         throw std::runtime_error(
             "this sanoTTS voice supports language '" + voice_language + "' only");
     }
@@ -206,8 +259,31 @@ runtime::TaskResult SanoTtsSession::run(const runtime::TaskRequest & request) {
     }
 
     const auto request_options = parse_request_options(request);
+    const bool want_words = request_return_timestamps(request) && runtime_ != nullptr;
+    std::vector<runtime::WordTimestamp> words;
     runtime::AudioBuffer merged;
     uint64_t rendered_chunks = 0;
+    // Pronounces one word on its own, for aligning word labels when the
+    // phoneme groups do not line up with the words. Empty when unavailable.
+    const word_timestamps::WordPhonemizer phonemize_word =
+        [&](const std::string & word) -> std::string {
+        if (frontend_ == nullptr) {
+            return {};
+        }
+        try {
+            const auto encoded = frontend_->encode(word);
+            std::string phonemes;
+            for (const auto id : encoded.token_ids) {
+                const std::string symbol = SanoTtsFrontend::symbol_for_id(id);
+                if (word_timestamps::is_phoneme_symbol(symbol)) {
+                    phonemes += symbol;
+                }
+            }
+            return phonemes;
+        } catch (const std::exception &) {
+            return {};
+        }
+    };
     // Renders one chunk, bisecting at whitespace when it phonemizes past the
     // duration model's token limit -- the codepoint budget cannot see phoneme
     // counts, so a dense 280-codepoint chunk can exceed 207 tokens.
@@ -254,7 +330,22 @@ runtime::TaskResult SanoTtsSession::run(const runtime::TaskRequest & request) {
                 chunk_options.seed = request_options.seed_from_text
                     ? sanotts_text_seed(chunk)
                     : request_options.seed + rendered_chunks;
-                audio = runtime_->synthesize(encoded.token_ids, chunk_options);
+                std::vector<int64_t> token_frames;
+                audio = runtime_->synthesize(
+                    encoded.token_ids,
+                    chunk_options,
+                    want_words ? &token_frames : nullptr);
+                if (want_words) {
+                    append_word_timestamps(
+                        words,
+                        chunk,
+                        encoded.token_ids,
+                        token_frames,
+                        phonemize_word,
+                        assets_->config.hop_length,
+                        static_cast<int64_t>(merged.samples.size()),
+                        static_cast<int64_t>(audio.samples.size()));
+                }
             } else {
                 // The piperlite decoder is deterministic; the seed option is
                 // documented as ignored for these voices.
@@ -263,8 +354,20 @@ runtime::TaskResult SanoTtsSession::run(const runtime::TaskRequest & request) {
                 audio = piper_runtime_->synthesize(encoded.token_ids, chunk_options);
             }
             ++rendered_chunks;
+            // Limit each clip while it is still in cache.
+            for (float & sample : audio.samples) {
+                sample = std::clamp(sample, -1.0F, 1.0F);
+            }
             runtime::append_audio_buffer(merged, audio);
         };
+    // Growing the output clip by clip copies long outputs repeatedly, so once
+    // enough chunks show the speaking rate, reserve room for the rest.
+    constexpr size_t kEstimateChunks = 16;
+    size_t text_bytes = 0;
+    for (const auto & chunk : chunks) {
+        text_bytes += chunk.size();
+    }
+    size_t rendered_bytes = 0;
     for (size_t index = 0; index < chunks.size(); ++index) {
         if (index != 0) {
             append_pause(
@@ -272,9 +375,12 @@ runtime::TaskResult SanoTtsSession::run(const runtime::TaskRequest & request) {
                 SanoTtsFrontend::boundary_pause_seconds(chunks[index - 1]));
         }
         render_chunk(chunks[index], 0);
-    }
-    for (float & sample : merged.samples) {
-        sample = std::clamp(sample, -1.0F, 1.0F);
+        rendered_bytes += chunks[index].size();
+        if (index + 1 == kEstimateChunks && chunks.size() > kEstimateChunks && rendered_bytes > 0) {
+            const double per_byte =
+                static_cast<double>(merged.samples.size()) / static_cast<double>(rendered_bytes);
+            merged.samples.reserve(static_cast<size_t>(per_byte * static_cast<double>(text_bytes) * 1.15));
+        }
     }
     engine::debug::trace_log_scalar("sanotts.text_chunk_size", chunk_size);
     engine::debug::trace_log_scalar(
@@ -282,6 +388,7 @@ runtime::TaskResult SanoTtsSession::run(const runtime::TaskRequest & request) {
         static_cast<int64_t>(chunks.size()));
     runtime::TaskResult result;
     result.audio_output = std::move(merged);
+    result.word_timestamps = std::move(words);
     return result;
 }
 

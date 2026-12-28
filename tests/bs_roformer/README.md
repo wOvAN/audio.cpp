@@ -7,7 +7,7 @@ audio-separator.
 ## Convert the reference checkpoint
 
 ```powershell
-python tests\bs_roformer\convert_reference_ckpt.py `
+python tools\gguf\bs_roformer_weights_prepare.py `
   --ckpt model_bs_roformer_ep_368_sdr_12.9628.ckpt `
   --config-path model_bs_roformer_ep_368_sdr_12.9628.yaml `
   --output-dir models\BS-RoFormer-ep368
@@ -76,8 +76,9 @@ about 173 MB.
 
 The CUDA graph now lowers non-causal axial attention through the framework's
 view-preserving Flash Attention path with F32 accumulation. Gate values are
-broadcast directly instead of materializing a repeated gate tensor. CPU and
-other backends retain the explicit attention implementation.
+broadcast directly instead of materializing a repeated gate tensor. Vulkan
+uses the same attention lowering; CPU and other backends retain the explicit
+attention implementation.
 
 RTX 3090 results for the same 8-second, 44.1 kHz stereo input:
 
@@ -133,3 +134,25 @@ HTDemucs and Mel-Band RoFormer in the Source separation tab, uploaded the same
 8-second WAV, and ran the visible Separate action. It loaded the standalone
 GGUF in 0.5 seconds and displayed two playable/downloadable tracks after a
 2.7-second separation run.
+
+## Multi-stem checkpoints
+
+The same preparation script supports BS-RoFormer-SW and preserves the YAML's
+ordered `training.instruments` when `target_instrument` is null. The runtime
+returns every learned stem; do not rename stems by an independently supplied
+order. Existing single-stem packages retain vocals plus derived instrumental.
+
+`run_python_reference.py --out <directory>` writes one float WAV per stem for
+multi-stem models. For a direct model comparison, use exactly one configured
+chunk of audio and `bs_roformer.num_overlap=1` in audio.cpp, so overlap-add
+policy does not confound the comparison. `--warmup` measures the second Python
+inference and reports `session.wall_ms` and CUDA peak allocator memory.
+
+Regression coverage should include existing BS and Mel single-stem packages,
+a multi-stem chunk versus Python, and multiple overlapping chunks reused in
+one session. Compare all named outputs and their frame counts, not only vocals.
+
+Install the reference checkout's declared dependencies before comparing outputs.
+The audio-separator revision used for the multi-stem validation requires
+`rotary-embedding-torch>=0.6.1,<0.7.0`; using 0.8.x can produce incorrect RoPE
+cache behavior in that reference implementation.

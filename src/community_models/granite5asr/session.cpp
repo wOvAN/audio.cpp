@@ -11,7 +11,7 @@
 #include "engine/framework/model_spec/package.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
-#include "engine/models/silero_vad/session.h"
+#include "engine/framework/runtime/registry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -24,15 +24,31 @@
 
 namespace engine::community_models::granite5asr {
 namespace json = engine::io::json;
+
+std::vector<std::string> languages_for_tokens(const std::vector<std::string> & tokens) {
+    const bool english_only_blank = !tokens.empty() && tokens.front() == "<|blank|>";
+    bool has_french = false;
+    bool has_japanese = false;
+    if (!english_only_blank) {
+        for (const auto & token : tokens) {
+            if (token == "<|fr|>") {
+                has_french = true;
+            } else if (token == "<|ja|>") {
+                has_japanese = true;
+            }
+        }
+    }
+    if (english_only_blank || !has_french || !has_japanese) {
+        return {"en"};
+    }
+    return {"en", "fr", "de", "es", "pt", "it", "ja"};
+}
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr float kDefaultChunkSeconds = 30.0f;
-constexpr size_t kDefaultGraphArenaBytes = 1024ull * 1024ull * 1024ull;
-
-std::filesystem::path default_spec_path() {
-    return engine::model_spec::default_spec_path("granite5asr");
-}
+constexpr size_t kDefaultGraphArenaBytes = 16ull * 1024ull * 1024ull;
 
 std::shared_ptr<const Granite5ASRAssets> require_assets(
     std::shared_ptr<const Granite5ASRAssets> assets) {
@@ -40,25 +56,6 @@ std::shared_ptr<const Granite5ASRAssets> require_assets(
         throw std::runtime_error("Granite 5 ASR session requires assets");
     }
     return assets;
-}
-
-assets::TensorStorageType parse_weight_storage(
-    const runtime::SessionOptions & options,
-    const std::string & family) {
-    const std::string key = family + ".weight_type";
-    const auto it = options.options.find(key);
-    if (it == options.options.end()) {
-        return assets::TensorStorageType::Native;
-    }
-    const auto type = assets::parse_tensor_storage_type(it->second);
-    if (type == assets::TensorStorageType::Native ||
-        type == assets::TensorStorageType::F32 ||
-        type == assets::TensorStorageType::F16 ||
-        type == assets::TensorStorageType::BF16 ||
-        type == assets::TensorStorageType::Q8_0) {
-        return type;
-    }
-    throw std::runtime_error(key + " supports only native, f32, f16, bf16, and q8_0");
 }
 
 size_t parse_graph_arena_bytes(
@@ -88,6 +85,9 @@ std::string parse_vad_model_path(
     }
     return "assets/framework/models/silero_vad";
 }
+
+const std::string kLanguageOptionHelp =
+    "Accepted and ignored. Granite has no language input. A result is labelled en unless decoding emits a trained language token such as <|fr|>.";
 
 void append_chunk_transcript(std::string & merged, std::string chunk_text) {
     chunk_text = engine::io::trim_ascii_whitespace(std::move(chunk_text));
@@ -135,7 +135,7 @@ public:
             }
         }
         try {
-            const auto resources = engine::model_spec::load_resource_bundle(request.model_path, default_spec_path());
+            const auto resources = engine::model_spec::load_resource_bundle(request.model_path, engine::model_spec::default_spec_path("granite5asr"));
             const auto config_root = resources.parse_json("config");
             const auto model_type = json::optional_string(config_root, "model_type", "");
             return model_type == "granite_speech5_ctc" || model_type == "granite5asr" || model_type == "granite_speech";
@@ -147,17 +147,17 @@ public:
     runtime::ModelInspection inspect(const runtime::ModelLoadRequest & request) const override {
         const auto resources = engine::model_spec::load_resource_bundle(
             request.model_path,
-            default_spec_path());
+            engine::model_spec::default_spec_path("granite5asr"));
         runtime::ModelInspection inspection;
         inspection.cli.request_options = {
-            {"language", "code", "Compatibility-only language option; recognition remains English-only.", false, "en"},
+            {"language", "code", kLanguageOptionHelp, false, "en"},
             {"audio_chunk_mode", "auto|fixed|vad|none", "Offline audio chunking mode: auto, fixed, vad, or none. VAD requires a regular model file; otherwise the planner uses fixed chunks. Default: auto.", false, "auto"},
             {"audio_chunk_duration_sec", "float", "Positive maximum audio chunk duration for fixed and VAD chunking. Default: 30.", false, "30", "0.001"},
         };
         inspection.cli.session_options = {
             {"granite5asr.weight_type", "native|f32|f16|bf16|q8_0", "Shared model weight storage type. Default: native.", false, "native"},
-            {"granite5asr.encoder_graph_arena_mb", "int", "Encoder graph arena size in MB. Positive MiB allocation; invalid/nonpositive values resolve to 1024 MiB. Default: 1024.", false, "1024", "1"},
-            {"granite5asr.vad_model_path", "string", "Path to a Silero VAD model file, not a directory; VAD runs only when this path is a regular file."},
+            {"granite5asr.encoder_graph_arena_mb", "int", "Minimum encoder graph metadata arena in MiB; grows with graph size. Invalid/nonpositive values resolve to 16 MiB. Default: 16.", false, "16", "1"},
+            {"granite5asr.vad_model_path", "string", "Path to a VAD weight file of any built-in VAD family (e.g. silero_vad_16k.safetensors), not a directory; VAD runs only when this path is a regular file."},
         };
         inspection.model_root = resources.model_root();
         inspection.metadata.family = family();
@@ -167,14 +167,20 @@ public:
             {runtime::VoiceTaskKind::Asr, {runtime::RunMode::Offline, runtime::RunMode::Streaming}},
         };
         inspection.capabilities.languages = {"en"};
+        try {
+            const auto tokenizer = engine::tokenizers::load_huggingface_tokenizer_json(
+                resources.require_file("tokenizer_json"));
+            inspection.capabilities.languages = languages_for_tokens(tokenizer->id_to_token());
+        } catch (...) {
+        }
         inspection.capabilities.supports_timestamps = true;
         inspection.discovered_configs = runtime::discover_named_assets_from_package_spec(
             request.model_path,
-            default_spec_path(),
+            engine::model_spec::default_spec_path("granite5asr"),
             engine::model_spec::ResourceKind::Files);
         inspection.discovered_weights = runtime::discover_named_assets_from_package_spec(
             request.model_path,
-            default_spec_path(),
+            engine::model_spec::default_spec_path("granite5asr"),
             engine::model_spec::ResourceKind::Tensors);
         return inspection;
     }
@@ -198,14 +204,15 @@ Granite5ASRSessionBase::Granite5ASRSessionBase(
     if (task_.task != runtime::VoiceTaskKind::Asr) {
         throw std::runtime_error("Granite 5 ASR only supports VoiceTaskKind::Asr");
     }
-    const auto storage_type = parse_weight_storage(RuntimeSessionBase::options(), family_impl());
+    const auto storage_type = runtime::parse_tensor_storage_option(
+        RuntimeSessionBase::options().options, family_impl() + ".weight_type",
+        assets::TensorStorageType::Native,
+        {assets::TensorStorageType::Native, assets::TensorStorageType::F32,
+         assets::TensorStorageType::F16, assets::TensorStorageType::BF16,
+         assets::TensorStorageType::Q8_0});
     const auto arena_bytes = parse_graph_arena_bytes(RuntimeSessionBase::options(), family_impl());
-    encoder_ = std::unique_ptr<Granite5ConformerEncoderRuntime>(
-        new Granite5ConformerEncoderRuntime(
-            assets_,
-            execution_context(),
-            storage_type,
-            arena_bytes));
+    encoder_ = std::make_unique<Granite5ConformerEncoderRuntime>(
+        assets_, execution_context(), storage_type, arena_bytes);
 }
 
 Granite5ASRSessionBase::~Granite5ASRSessionBase() = default;
@@ -226,7 +233,7 @@ runtime::IOfflineVoiceTaskSession & Granite5ASRSessionBase::vad_session() {
     if (vad_session_ == nullptr) {
         runtime::ModelLoadRequest load_request;
         load_request.model_path = vad_model_path_;
-        vad_model_ = engine::models::silero_vad::load_silero_vad_model(load_request);
+        vad_model_ = runtime::load_vad_model(load_request);
         auto session = vad_model_->create_task_session(
             runtime::TaskSpec{runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline},
             runtime::SessionOptions{options().backend, {}});
@@ -285,9 +292,33 @@ TimedTranscript Granite5ASRSessionBase::transcribe_audio(
         if (pieces.empty()) {
             return out;
         }
-        std::vector<int32_t> ids;
-        ids.reserve(pieces.size());
+        const auto & token_table = assets_->tokenizer->id_to_token();
+        std::vector<CtcPiece> spoken;
+        spoken.reserve(pieces.size());
         for (const auto & piece : pieces) {
+            std::string token;
+            if (piece.id >= 0 && static_cast<size_t>(piece.id) < token_table.size()) {
+                token = token_table[static_cast<size_t>(piece.id)];
+            }
+            const std::string language = language_code_from_token(token);
+            if (!language.empty()) {
+                if (out.transcript.language.empty()) {
+                    out.transcript.language = language;
+                }
+                continue;
+            }
+            // Filter before both transcript decoding and word timestamp assembly.
+            if (assets_->tokenizer->is_special_token_id(piece.id)) {
+                continue;
+            }
+            spoken.push_back(piece);
+        }
+        if (spoken.empty()) {
+            return out;
+        }
+        std::vector<int32_t> ids;
+        ids.reserve(spoken.size());
+        for (const auto & piece : spoken) {
             ids.push_back(piece.id);
         }
         out.transcript.text = assets_->tokenizer->decode_ids(ids);
@@ -295,7 +326,7 @@ TimedTranscript Granite5ASRSessionBase::transcribe_audio(
         const int64_t max_end_sample = std::min(audio_samples, sample_offset + clip_samples);
         out.words = words_from_ctc_pieces(
             *assets_->tokenizer,
-            pieces,
+            spoken,
             frame_samples,
             sample_offset,
             max_end_sample,
@@ -311,12 +342,22 @@ TimedTranscript Granite5ASRSessionBase::transcribe_audio(
     auto append_clip = [&](TimedTranscript & merged, TimedTranscript && clip) {
         append_chunk_transcript(merged.transcript.text, std::move(clip.transcript.text));
         merged.words.insert(merged.words.end(), clip.words.begin(), clip.words.end());
+        if (merged.transcript.language.empty() && !clip.transcript.language.empty()) {
+            merged.transcript.language = std::move(clip.transcript.language);
+        }
+    };
+    auto label_language = [](TimedTranscript & clip) {
+        if (clip.transcript.language.empty()) {
+            clip.transcript.language = "en";
+        }
     };
 
+    const int64_t frames = static_cast<int64_t>(audio.samples.size() / std::max(1, audio.channels));
     const auto mode = engine::audio::parse_audio_chunk_mode(options);
     if (mode == engine::audio::AudioChunkMode::None) {
         auto clip = take_clip(transcribe_clip(audio, 0));
-        clip.transcript.language = "en";
+        engine::debug::log_asr_chunk_progress("granite5asr", 0, 1, 0, frames, frames, audio.sample_rate);
+        label_language(clip);
         return clip;
     }
 
@@ -325,12 +366,12 @@ TimedTranscript Granite5ASRSessionBase::transcribe_audio(
 
     if (duration_sec <= chunk_duration_sec) {
         auto clip = take_clip(transcribe_clip(audio, 0));
-        clip.transcript.language = "en";
+        engine::debug::log_asr_chunk_progress("granite5asr", 0, 1, 0, frames, frames, audio.sample_rate);
+        label_language(clip);
         return clip;
     }
 
     TimedTranscript merged;
-    merged.transcript.language = "en";
     if ((mode == engine::audio::AudioChunkMode::Vad || mode == engine::audio::AudioChunkMode::Auto) &&
         engine::io::is_existing_file(vad_model_path_)) {
         try {
@@ -340,11 +381,15 @@ TimedTranscript Granite5ASRSessionBase::transcribe_audio(
                 static_cast<int64_t>(std::llround(0.25 * static_cast<double>(audio.sample_rate))),
             };
             const auto spans = engine::audio::plan_vad_audio_chunks(audio, vad_session(), vad_options);
-            for (const auto & span : spans) {
+            for (size_t i = 0; i < spans.size(); ++i) {
+                const auto & span = spans[i];
                 const auto chunk_buf = engine::audio::slice_audio_buffer(audio, span);
                 append_clip(merged, transcribe_clip(chunk_buf, span.start_sample));
+                engine::debug::log_asr_chunk_progress(
+                    "granite5asr", i, spans.size(), span.start_sample, span.end_sample, frames, audio.sample_rate);
             }
             merged.transcript.text = engine::io::trim_ascii_whitespace(std::move(merged.transcript.text));
+            label_language(merged);
             return merged;
         } catch (...) {
             merged.words.clear();
@@ -353,16 +398,19 @@ TimedTranscript Granite5ASRSessionBase::transcribe_audio(
     }
 
     const int64_t samples = static_cast<int64_t>(std::llround(static_cast<double>(chunk_duration_sec) * static_cast<double>(audio.sample_rate)));
-    const int64_t frames = static_cast<int64_t>(audio.samples.size() / std::max(1, audio.channels));
     const auto chunks = engine::audio::plan_audio_chunks(
         frames,
         {samples, samples, engine::audio::AudioChunkPadMode::Zero, engine::audio::AudioChunkTailAlignment::Start, 0});
-    for (const auto & chunk : chunks) {
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const auto & chunk = chunks[i];
         runtime::TimeSpan span{chunk.output_start_sample, chunk.output_start_sample + chunk.valid_samples};
         const auto chunk_buf = engine::audio::slice_audio_buffer(audio, span);
         append_clip(merged, transcribe_clip(chunk_buf, span.start_sample));
+        engine::debug::log_asr_chunk_progress(
+            "granite5asr", i, chunks.size(), span.start_sample, span.end_sample, frames, audio.sample_rate);
     }
     merged.transcript.text = engine::io::trim_ascii_whitespace(std::move(merged.transcript.text));
+    label_language(merged);
     return merged;
 }
 
@@ -386,7 +434,7 @@ runtime::RunMode Granite5ASROfflineSession::run_mode() const {
     return run_mode_impl();
 }
 
-void Granite5ASROfflineSession::prepare(const runtime::SessionPreparationRequest & request) {
+void Granite5ASROfflineSession::prepare(const runtime::SessionPreparationRequest &) {
     mark_prepared();
 }
 
@@ -424,7 +472,7 @@ runtime::RunMode Granite5ASRStreamingSession::run_mode() const {
     return run_mode_impl();
 }
 
-void Granite5ASRStreamingSession::prepare(const runtime::SessionPreparationRequest & request) {
+void Granite5ASRStreamingSession::prepare(const runtime::SessionPreparationRequest &) {
     mark_prepared();
 }
 
@@ -442,6 +490,8 @@ void Granite5ASRStreamingSession::start_stream(const runtime::TaskRequest & requ
     streaming_audio_ = runtime::AudioBuffer{};
     streaming_audio_.sample_rate = 16000;
     streaming_audio_.channels = 1;
+    stream_input_rate_ = 0;
+    stream_input_samples_ = 0;
 }
 
 void Granite5ASRStreamingSession::set_stream_event_sink(runtime::StreamEventCallback sink) {
@@ -450,11 +500,22 @@ void Granite5ASRStreamingSession::set_stream_event_sink(runtime::StreamEventCall
 
 void Granite5ASRStreamingSession::reset() {
     streaming_audio_.samples.clear();
+    stream_input_rate_ = 0;
+    stream_input_samples_ = 0;
 }
 
 runtime::StreamEvent Granite5ASRStreamingSession::process_audio_chunk(const runtime::AudioChunk & chunk) {
     require_prepared("Granite 5 ASR process_audio_chunk()");
     if (!chunk.samples.empty()) {
+        const int channels = std::max(1, chunk.channels);
+        const int64_t frames = static_cast<int64_t>(chunk.samples.size() / static_cast<size_t>(channels));
+        const int32_t rate = chunk.sample_rate > 0 ? chunk.sample_rate : 16000;
+        if (stream_input_rate_ == 0) {
+            stream_input_rate_ = rate;
+        }
+        stream_input_samples_ += rate == stream_input_rate_
+            ? frames
+            : scale_sample_to_rate(frames, rate, stream_input_rate_);
         const auto mono = engine::audio::convert_interleaved_audio_to_mono_linear_resampled(
             chunk.samples,
             chunk.sample_rate,
@@ -465,12 +526,31 @@ runtime::StreamEvent Granite5ASRStreamingSession::process_audio_chunk(const runt
     return {};
 }
 
+void Granite5ASRStreamingSession::remap_stream_words(std::vector<runtime::WordTimestamp> & words) const {
+    if (stream_input_rate_ <= 0 || stream_input_rate_ == streaming_audio_.sample_rate) {
+        return;
+    }
+    for (auto & word : words) {
+        word.span.start_sample = scale_sample_to_rate(
+            word.span.start_sample, streaming_audio_.sample_rate, stream_input_rate_);
+        word.span.end_sample = scale_sample_to_rate(
+            word.span.end_sample, streaming_audio_.sample_rate, stream_input_rate_);
+        if (stream_input_samples_ > 0 && word.span.end_sample > stream_input_samples_) {
+            word.span.end_sample = stream_input_samples_;
+        }
+        if (word.span.end_sample <= word.span.start_sample) {
+            word.span.end_sample = word.span.start_sample + 1;
+        }
+    }
+}
+
 runtime::TaskResult Granite5ASRStreamingSession::finish_stream() {
     require_prepared("Granite 5 ASR finish_stream()");
-    const auto transcript = transcribe_audio(streaming_audio_, streaming_request_.options);
+    auto transcript = transcribe_audio(streaming_audio_, streaming_request_.options);
+    remap_stream_words(transcript.words);
     runtime::TaskResult result;
-    result.text_output = transcript.transcript;
-    result.word_timestamps = transcript.words;
+    result.text_output = std::move(transcript.transcript);
+    result.word_timestamps = std::move(transcript.words);
     return result;
 }
 
@@ -518,7 +598,9 @@ std::unique_ptr<Granite5ASRLoadedModel> load_granite5asr_model(
     capabilities.supported_tasks = {
         {runtime::VoiceTaskKind::Asr, {runtime::RunMode::Offline, runtime::RunMode::Streaming}},
     };
-    capabilities.languages = {"en"};
+    capabilities.languages = assets->tokenizer != nullptr
+        ? languages_for_tokens(assets->tokenizer->id_to_token())
+        : std::vector<std::string>{"en"};
     capabilities.supports_timestamps = true;
 
     return std::make_unique<Granite5ASRLoadedModel>(

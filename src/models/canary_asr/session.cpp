@@ -1,4 +1,7 @@
 #include "engine/models/canary_asr/model.h"
+#include "engine/models/canary_asr/language.h"
+
+#include "engine/framework/debug/profiler.h"
 
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/audio/conversion.h"
@@ -40,6 +43,7 @@ public:
         mark_prepared();
     }
     runtime::TaskResult run(const runtime::TaskRequest & request) override {
+        const auto wall_start = std::chrono::steady_clock::now();
         require_prepared("Canary run");
         auto validation_options = request.options;
         validation_options.erase("punc");
@@ -50,15 +54,14 @@ public:
         }
         const auto language = runtime::find_option(request.options, {"language"}).value_or("en");
         const auto target = runtime::find_option(request.options, {"target_language"}).value_or(language);
+        static const std::vector<std::string> languages = {"en", "de", "es", "fr"};
         for (const auto & code : {language, target}) {
-            if (code != "en" && code != "de" && code != "es" && code != "fr") {
+            if (text::language_index(languages, code) < 0) {
                 throw std::runtime_error("Canary supports en, de, es and fr");
             }
         }
         const bool pnc = runtime::parse_bool_option(runtime::find_option(request.options, {"punc", "pnc"}).value_or("true"), "punc");
-        const std::vector<std::string> prompt_text = {"<|startofcontext|>", "<|startoftranscript|>",
-            "<|emo:undefined|>", "<|" + language + "|>", "<|" + target + "|>", pnc ? "<|pnc|>" : "<|nopnc|>",
-            "<|noitn|>", "<|notimestamp|>", "<|nodiarize|>"};
+        const auto prompt_text = canary_asr::prompt_tokens(language, target, pnc);
         std::vector<int32_t> prompt;
         for (const auto & token : prompt_text) {
             prompt.push_back(assets_->special_token(token));
@@ -71,7 +74,7 @@ public:
         }
         const float seconds = audio::parse_audio_chunk_seconds_override(request.options).value_or(40.0f);
         if (!std::isfinite(seconds) || seconds <= 0.0f || seconds > 40.0f) {
-            throw std::runtime_error("Canary audio_chunk_duration_sec must be positive and at most 40");
+            throw runtime::InvalidRequestError("Canary audio_chunk_duration_sec must be positive and at most 40");
         }
         const int64_t chunk_samples = mode == audio::AudioChunkMode::None ? static_cast<int64_t>(mono.size())
             : static_cast<int64_t>(seconds * 16000);
@@ -95,7 +98,7 @@ public:
         result.text_output = runtime::Transcript{"", target};
         const int64_t max_tokens = runtime::parse_i64_option(request.options, {"max_tokens"}).value_or(0);
         if (max_tokens < 0) {
-            throw std::runtime_error("Canary max_tokens must not be negative");
+            throw runtime::InvalidRequestError("Canary max_tokens must not be negative");
         }
         for (const auto & chunk : chunks) {
             const auto start = mono.begin() + chunk.copy_start_sample;
@@ -119,6 +122,7 @@ public:
             trace(debug::LogLevel::Info, "canary_asr", "chunk=" + std::to_string(chunk.index) +
                 " samples=" + std::to_string(chunk.valid_samples) + " tokens=" + std::to_string(tokens.size()));
         }
+        engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
         return result;
     }
 

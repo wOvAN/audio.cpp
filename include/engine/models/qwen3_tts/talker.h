@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/assets/tensor_source.h"
+#include "engine/framework/core/backend.h"
 #include "engine/models/qwen3_tts/assets.h"
 #include "engine/models/qwen3_tts/types.h"
 
@@ -31,6 +32,7 @@ struct Qwen3TalkerPrefill {
     std::string language = "Auto";
     bool icl_mode = false;
     bool x_vector_only_mode = false;
+    Qwen3TextConditioningMode text_conditioning_mode = Qwen3TextConditioningMode::Prefill;
 };
 
 struct Qwen3TalkerCodes {
@@ -70,14 +72,17 @@ public:
 
     std::shared_ptr<const Qwen3TalkerWeightsRuntime> create_weights_runtime(
         std::shared_ptr<const Qwen3TTSAssets> assets,
-        core::BackendType backend_type,
-        int device,
-        int threads,
+        const core::BackendConfig & backend_config,
         size_t graph_arena_bytes,
         size_t talker_constant_context_bytes,
         size_t code_predictor_constant_context_bytes,
         engine::assets::TensorStorageType weight_storage_type,
-        Qwen3TTSPerfMode perf_mode) const;
+        Qwen3TTSPerfMode perf_mode,
+        int64_t kv_cache_alignment = 1,
+        bool packed_projections = false,
+        ggml_type kv_cache_type = GGML_TYPE_F32,
+        bool optimized_kv_cache_write = false,
+        bool bf16_activations = false) const;
 
     std::shared_ptr<Qwen3TalkerStepRuntime> create_step_runtime(
         std::shared_ptr<const Qwen3TalkerWeightsRuntime> weights,

@@ -14,13 +14,19 @@
 
 #include "audiocpp.h"
 
+#include <ggml.h>
+
 #include "engine/framework/runtime/task_vocabulary.h"
 
+#include "engine/framework/debug/trace.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/module.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/model.h"
 #include "engine/framework/runtime/registry.h"
 #include "engine/framework/runtime/session.h"
+#include "engine/framework/runtime/options.h"
+#include "engine/framework/io/json.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -54,6 +60,64 @@ namespace {
 thread_local std::string g_last_error;
 
 const char * const kEmptyString = "";
+
+struct LogCallbackState {
+    audiocpp_log_callback callback = nullptr;
+    void * user_data = nullptr;
+};
+
+std::mutex g_log_mutex;
+LogCallbackState g_log_state;
+
+audiocpp_log_level ggml_to_audiocpp_log_level(enum ggml_log_level level) {
+    switch (level) {
+    case GGML_LOG_LEVEL_DEBUG: return AUDIOCPP_LOG_LEVEL_DEBUG;
+    case GGML_LOG_LEVEL_INFO:  return AUDIOCPP_LOG_LEVEL_INFO;
+    case GGML_LOG_LEVEL_WARN:  return AUDIOCPP_LOG_LEVEL_WARN;
+    case GGML_LOG_LEVEL_ERROR: return AUDIOCPP_LOG_LEVEL_ERROR;
+    case GGML_LOG_LEVEL_CONT:  return AUDIOCPP_LOG_LEVEL_CONT;
+    case GGML_LOG_LEVEL_NONE:
+    default:
+        return AUDIOCPP_LOG_LEVEL_NONE;
+    }
+}
+
+audiocpp_log_level engine_to_audiocpp_log_level(engine::debug::LogLevel level) {
+    switch (level) {
+    case engine::debug::LogLevel::Debug:   return AUDIOCPP_LOG_LEVEL_DEBUG;
+    case engine::debug::LogLevel::Info:    return AUDIOCPP_LOG_LEVEL_INFO;
+    case engine::debug::LogLevel::Warning: return AUDIOCPP_LOG_LEVEL_WARN;
+    case engine::debug::LogLevel::Error:   return AUDIOCPP_LOG_LEVEL_ERROR;
+    default:
+        return AUDIOCPP_LOG_LEVEL_NONE;
+    }
+}
+
+void ggml_log_adapter(enum ggml_log_level level, const char * text, void * /*user_data*/) {
+    audiocpp_log_callback cb = nullptr;
+    void * ud = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        cb = g_log_state.callback;
+        ud = g_log_state.user_data;
+    }
+    if (cb) {
+        cb(ggml_to_audiocpp_log_level(level), text, ud);
+    }
+}
+
+void engine_log_adapter(engine::debug::LogLevel level, const char * text, void * /*user_data*/) {
+    audiocpp_log_callback cb = nullptr;
+    void * ud = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        cb = g_log_state.callback;
+        ud = g_log_state.user_data;
+    }
+    if (cb) {
+        cb(engine_to_audiocpp_log_level(level), text, ud);
+    }
+}
 
 #ifdef GGML_BACKEND_DL
 std::once_flag g_backend_load_once;
@@ -108,10 +172,22 @@ audiocpp_status guard(Fn && fn, audiocpp_status runtime_status = AUDIOCPP_ERR_RU
     } catch (const std::invalid_argument & e) {
         g_last_error = e.what();
         return AUDIOCPP_ERR_INVALID_ARGUMENT;
+    } catch (const rt::InvalidRequestError & e) {
+        /* Caller input such as a malformed option value: not a load or runtime failure. */
+        g_last_error = e.what();
+        return AUDIOCPP_ERR_INVALID_ARGUMENT;
     } catch (const std::exception & e) {
+        if (engine::core::is_run_cancelled()) {
+            g_last_error = std::string("cancelled: ") + e.what();
+            return AUDIOCPP_ERR_CANCELLED;
+        }
         g_last_error = e.what();
         return runtime_status;
     } catch (...) {
+        if (engine::core::is_run_cancelled()) {
+            g_last_error = "cancelled: unknown error";
+            return AUDIOCPP_ERR_CANCELLED;
+        }
         g_last_error = "unknown error";
         return runtime_status;
     }
@@ -130,6 +206,8 @@ engine::core::BackendType parse_backend_type(const std::string & value) {
     if (value == "hip" || value == "rocm") return engine::core::BackendType::Hip;
     if (value == "vulkan") return engine::core::BackendType::Vulkan;
     if (value == "metal") return engine::core::BackendType::Metal;
+    if (value == "webgpu") return engine::core::BackendType::WebGPU;
+    if (value == "sycl") return engine::core::BackendType::Sycl;
     if (value == "best") return engine::core::BackendType::BestAvailable;
     throw std::invalid_argument("unsupported backend: " + value);
 }
@@ -219,6 +297,18 @@ struct audiocpp_session {
     std::unique_ptr<rt::IVoiceTaskSession> session;
     rt::RunMode mode = rt::RunMode::Offline;
     std::string family;
+    bool has_backend_info = false;
+    std::string backend_name;
+    int backend_device = 0;
+    std::string backend_device_name;
+    std::string backend_device_description;
+    struct PreparedSeed {
+        std::weak_ptr<const char> revision;
+        std::string value;
+    };
+    std::optional<PreparedSeed> prepared_seed;
+    std::shared_ptr<engine::core::RunCancellationState> run_cancellation_state =
+        std::make_shared<engine::core::RunCancellationState>();
 
     rt::IOfflineVoiceTaskSession & offline() const {
         auto * offline = dynamic_cast<rt::IOfflineVoiceTaskSession *>(session.get());
@@ -226,6 +316,13 @@ struct audiocpp_session {
             throw std::runtime_error("session does not support offline execution");
         }
         return *offline;
+    }
+
+    rt::IBatchedOfflineVoiceTaskSession * batched() const noexcept {
+        if (mode != rt::RunMode::Offline) {
+            return nullptr;
+        }
+        return dynamic_cast<rt::IBatchedOfflineVoiceTaskSession *>(session.get());
     }
 
     rt::IStreamingVoiceTaskSession & streaming() const {
@@ -238,11 +335,15 @@ struct audiocpp_session {
 };
 
 struct audiocpp_request {
-    rt::TaskRequest request;
+    // Handles are individually non-thread-safe. The scoped seed substitution
+    // below restores the caller's sentinel without copying audio payloads.
+    mutable rt::TaskRequest request;
+    mutable std::shared_ptr<const char> seed_revision;
 };
 
 struct audiocpp_result {
     rt::TaskResult result;
+    mutable std::optional<std::string> custom_schema_json;
     /* An event exposes its contents through a result view that it owns. The
      * view has the same type as an owned result and there is a public free for
      * that type, so freeing one has to be a no-op rather than a double free. */
@@ -254,6 +355,42 @@ struct audiocpp_event {
     std::vector<rt::VoiceActivityEvent> voice_activity;
     bool is_final = false;
 };
+
+namespace {
+
+class RequestSeedScope {
+public:
+    RequestSeedScope(audiocpp_session & session, const audiocpp_request * request) {
+        auto pending = std::move(session.prepared_seed);
+        session.prepared_seed.reset();
+        if (request == nullptr) return;
+        auto & options = request->request.options;
+        const auto seed = options.find("seed");
+        if (seed == options.end() || seed->second != "-1") return;
+        if (!request->seed_revision) request->seed_revision = std::make_shared<const char>(0);
+        if (pending && pending->revision.lock() == request->seed_revision) {
+            seed->second = std::move(pending->value);
+        } else {
+            rt::resolve_random_seed(options);
+        }
+        value_ = &seed->second;
+        revision_ = request->seed_revision;
+    }
+    ~RequestSeedScope() { if (value_) value_->swap(original_); }
+    RequestSeedScope(const RequestSeedScope &) = delete;
+    RequestSeedScope & operator=(const RequestSeedScope &) = delete;
+
+    void retain_preparation(audiocpp_session & session) const {
+        if (value_) session.prepared_seed = audiocpp_session::PreparedSeed{revision_, *value_};
+    }
+
+private:
+    std::string * value_ = nullptr;
+    std::string original_ = "-1";
+    std::weak_ptr<const char> revision_;
+};
+
+} // namespace
 
 namespace {
 
@@ -320,8 +457,26 @@ const char * audiocpp_status_string(audiocpp_status status) {
         case AUDIOCPP_ERR_OUT_OF_MEMORY: return "out of memory";
         case AUDIOCPP_ERR_OUT_OF_RANGE: return "index out of range";
         case AUDIOCPP_ERR_NOT_AVAILABLE: return "not available";
+        case AUDIOCPP_ERR_CANCELLED: return "cancelled";
     }
     return "unknown status";
+}
+
+/* ------------------------------------------------------------------ */
+/* Logging                                                             */
+/* ------------------------------------------------------------------ */
+
+void audiocpp_log_set(audiocpp_log_callback log_callback, void * user_data) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log_state.callback = log_callback;
+    g_log_state.user_data = user_data;
+    if (log_callback != nullptr) {
+        ggml_log_set(ggml_log_adapter, nullptr);
+        engine::debug::set_log_callback(engine_log_adapter, nullptr);
+    } else {
+        ggml_log_set(nullptr, nullptr);
+        engine::debug::set_log_callback(nullptr, nullptr);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -548,6 +703,14 @@ audiocpp_status audiocpp_session_create(const audiocpp_model * model,
                                         const audiocpp_backend_config * backend_config,
                                         const audiocpp_options * options,
                                         audiocpp_session ** out_session) {
+    return audiocpp_session_create_with_impl(
+        model, task, mode, backend_config, nullptr, options, out_session);
+}
+
+audiocpp_status audiocpp_session_create_with_impl(
+        const audiocpp_model * model, const char * task, const char * mode,
+        const audiocpp_backend_config * backend_config, const char * impl,
+        const audiocpp_options * options, audiocpp_session ** out_session) {
     if (model == nullptr || task == nullptr || mode == nullptr || out_session == nullptr) {
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "model, task, mode and out_session must be non-null");
     }
@@ -566,6 +729,7 @@ audiocpp_status audiocpp_session_create(const audiocpp_model * model,
             session_options.backend.device = backend_config->device;
             session_options.backend.threads = backend_config->threads;
         }
+        session_options.backend.impl = impl ? impl : "";
         session_options.options = option_map(options);
 
         auto handle = std::make_unique<audiocpp_session>();
@@ -574,6 +738,16 @@ audiocpp_status audiocpp_session_create(const audiocpp_model * model,
         handle->mode = spec.mode;
         handle->session = model->model->create_task_session(spec, session_options);
         handle->family = handle->session->family();
+        const auto resolved = engine::core::resolve_effective_backend_device(session_options.backend);
+        handle->has_backend_info = true;
+        handle->backend_name = !resolved.info.backend_option.empty()
+            ? resolved.info.backend_option
+            : (!resolved.info.backend.empty()
+                ? resolved.info.backend
+                : engine::core::backend_option_label(resolved.type));
+        handle->backend_device = resolved.device;
+        handle->backend_device_name = resolved.info.device_name;
+        handle->backend_device_description = resolved.info.description;
         *out_session = handle.release();
         return AUDIOCPP_OK;
     });
@@ -588,14 +762,34 @@ const char * audiocpp_session_family(const audiocpp_session * session) {
     return session->family.c_str();
 }
 
+audiocpp_status audiocpp_session_backend(const audiocpp_session * session,
+                                         const char ** out_backend,
+                                         int * out_device,
+                                         const char ** out_device_name,
+                                         const char ** out_device_description) {
+    if (session == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "session must be non-null");
+    }
+    if (!session->has_backend_info) {
+        return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "session backend metadata is not available");
+    }
+    assign_out(out_backend, session->backend_name);
+    if (out_device != nullptr) *out_device = session->backend_device;
+    assign_out(out_device_name, session->backend_device_name);
+    assign_out(out_device_description, session->backend_device_description);
+    return AUDIOCPP_OK;
+}
+
 audiocpp_status audiocpp_session_prepare(audiocpp_session * session, const audiocpp_request * request) {
     if (session == nullptr) {
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "session must be non-null");
     }
     return guard([&] {
+        RequestSeedScope seed(*session, request);
         const rt::TaskRequest empty;
         const auto & task_request = request != nullptr ? request->request : empty;
         session->session->prepare(rt::build_preparation_request(task_request));
+        seed.retain_preparation(*session);
         return AUDIOCPP_OK;
     });
 }
@@ -610,7 +804,9 @@ audiocpp_status audiocpp_session_run(audiocpp_session * session,
     if (session->mode != rt::RunMode::Offline) {
         return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "session was created in streaming mode");
     }
-    return guard([&] {
+    auto scope = engine::core::enter_cancellable_run_scope(session->run_cancellation_state);
+    audiocpp_status status = guard([&] {
+        RequestSeedScope seed(*session, request);
         const rt::TaskRequest empty;
         const auto & task_request = request != nullptr ? request->request : empty;
         /* Always prepared with the request that is about to run, exactly as
@@ -624,6 +820,163 @@ audiocpp_status audiocpp_session_run(audiocpp_session * session,
         *out_result = handle.release();
         return AUDIOCPP_OK;
     });
+    if (status == AUDIOCPP_OK &&
+        session->run_cancellation_state->run_stopped.load(std::memory_order_acquire)) {
+        if (*out_result != nullptr) {
+            audiocpp_result_free(*out_result);
+            *out_result = nullptr;
+        }
+        g_last_error = "cancelled: run stopped by request";
+        return AUDIOCPP_ERR_CANCELLED;
+    }
+    return status;
+}
+
+namespace {
+
+std::vector<rt::TaskRequest> build_batch_task_requests(
+    audiocpp_session & session,
+    const audiocpp_request * const * requests,
+    size_t count) {
+    auto pending_seed = std::move(session.prepared_seed);
+    session.prepared_seed.reset();
+
+    std::vector<rt::TaskRequest> task_requests;
+    task_requests.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (requests[i] == nullptr) {
+            throw std::invalid_argument("batch request entry must be non-null");
+        }
+        rt::TaskRequest copy = requests[i]->request;
+        const auto seed = copy.options.find("seed");
+        if (seed != copy.options.end() && seed->second == "-1") {
+            if (i == 0 && pending_seed &&
+                requests[0]->seed_revision &&
+                pending_seed->revision.lock() == requests[0]->seed_revision) {
+                seed->second = std::move(pending_seed->value);
+            } else {
+                rt::resolve_random_seed(copy.options);
+            }
+        }
+        task_requests.push_back(std::move(copy));
+    }
+    return task_requests;
+}
+
+}  // namespace
+
+int audiocpp_session_supports_batch(const audiocpp_session * session) {
+    if (session == nullptr) return 0;
+    return session->batched() != nullptr ? 1 : 0;
+}
+
+audiocpp_status audiocpp_session_run_batch(audiocpp_session * session,
+                                           const audiocpp_request * const * requests,
+                                           size_t count,
+                                           audiocpp_result ** out_results) {
+    if (out_results != nullptr) {
+        for (size_t i = 0; i < count; ++i) {
+            out_results[i] = nullptr;
+        }
+    }
+    if (session == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "session must be non-null");
+    }
+    if (count > 0 && (requests == nullptr || out_results == nullptr)) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "requests and out_results must be non-null when count > 0");
+    }
+    if (session->mode != rt::RunMode::Offline) {
+        return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "session was created in streaming mode");
+    }
+    auto * batched = session->batched();
+    if (batched == nullptr) {
+        return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "session does not support native offline batching");
+    }
+    if (count == 0) {
+        g_last_error.clear();
+        session->prepared_seed.reset();
+        return AUDIOCPP_OK;
+    }
+    return guard([&] {
+        auto task_requests = build_batch_task_requests(*session, requests, count);
+        session->session->prepare(rt::build_preparation_request(task_requests.front()));
+
+        auto results = batched->run_batch(task_requests);
+        if (results.size() != count) {
+            throw std::runtime_error("batched session returned an unexpected result count");
+        }
+
+        std::vector<std::unique_ptr<audiocpp_result>> handles;
+        handles.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto handle = std::make_unique<audiocpp_result>();
+            handle->result = std::move(results[i]);
+            handles.push_back(std::move(handle));
+        }
+        for (size_t i = 0; i < count; ++i) {
+            out_results[i] = handles[i].release();
+        }
+        return AUDIOCPP_OK;
+    });
+}
+
+audiocpp_status audiocpp_session_run_batch_callback(audiocpp_session * session,
+                                                    const audiocpp_request * const * requests,
+                                                    size_t count,
+                                                    audiocpp_batch_result_callback callback,
+                                                    void * user_data) {
+    if (session == nullptr || callback == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "session and callback must be non-null");
+    }
+    if (count > 0 && requests == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "requests must be non-null when count > 0");
+    }
+    if (session->mode != rt::RunMode::Offline) {
+        return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "session was created in streaming mode");
+    }
+    auto * batched = session->batched();
+    if (batched == nullptr) {
+        return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "session does not support native offline batching");
+    }
+    if (count == 0) {
+        g_last_error.clear();
+        session->prepared_seed.reset();
+        return AUDIOCPP_OK;
+    }
+    return guard([&] {
+        auto task_requests = build_batch_task_requests(*session, requests, count);
+        session->session->prepare(rt::build_preparation_request(task_requests.front()));
+
+        std::vector<bool> completed(count, false);
+        size_t completed_count = 0;
+        batched->run_batch(task_requests, [&](size_t index, rt::TaskResult result) {
+            if (index >= count || completed[index]) {
+                throw std::runtime_error("batched session returned an invalid result index");
+            }
+            audiocpp_result view;
+            view.result = std::move(result);
+            view.owned = false;
+            completed[index] = true;
+            ++completed_count;
+            callback(index, &view, user_data);
+        });
+        if (completed_count != count) {
+            throw std::runtime_error("batched session returned an unexpected result count");
+        }
+        return AUDIOCPP_OK;
+    });
+}
+
+/* ------------------------------------------------------------------ */
+/* Cancellation                                                        */
+/* ------------------------------------------------------------------ */
+
+audiocpp_status audiocpp_cancel_session(audiocpp_session * session) {
+    if (session == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "session must be non-null");
+    }
+    engine::core::request_run_cancellation(session->run_cancellation_state);
+    return AUDIOCPP_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -672,6 +1025,7 @@ audiocpp_status audiocpp_request_set_text_language(audiocpp_request * request, c
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "request must be non-null");
     }
     return guard([&] {
+        request->seed_revision.reset();
         /* Deliberately not touching request->request.options: that is the whole
          * difference between this and set_text's language argument. */
         if (!request->request.text_input.has_value()) {
@@ -687,6 +1041,7 @@ audiocpp_status audiocpp_request_set_text(audiocpp_request * request, const char
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "request and text must be non-null");
     }
     return guard([&] {
+        request->seed_revision.reset();
         rt::Transcript transcript;
         transcript.text = text;
         if (language != nullptr) transcript.language = language;
@@ -712,6 +1067,7 @@ audiocpp_status audiocpp_request_set_audio(audiocpp_request * request,
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "request must be non-null");
     }
     return guard([&] {
+        request->seed_revision.reset();
         request->request.audio_input = make_audio_buffer(samples, frames, sample_rate, channels);
         return AUDIOCPP_OK;
     });
@@ -726,6 +1082,7 @@ audiocpp_status audiocpp_request_set_voice_audio(audiocpp_request * request,
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "request must be non-null");
     }
     return guard([&] {
+        request->seed_revision.reset();
         if (!request->request.voice.has_value()) request->request.voice = rt::VoiceCondition{};
         if (!request->request.voice->speaker.has_value()) request->request.voice->speaker = rt::VoiceReference{};
         request->request.voice->speaker->audio = make_audio_buffer(samples, frames, sample_rate, channels);
@@ -738,6 +1095,7 @@ audiocpp_status audiocpp_request_set_voice_id(audiocpp_request * request, const 
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "request and cached_voice_id must be non-null");
     }
     return guard([&] {
+        request->seed_revision.reset();
         if (!request->request.voice.has_value()) request->request.voice = rt::VoiceCondition{};
         if (!request->request.voice->speaker.has_value()) request->request.voice->speaker = rt::VoiceReference{};
         request->request.voice->speaker->cached_voice_id = std::string(cached_voice_id);
@@ -748,6 +1106,7 @@ audiocpp_status audiocpp_request_set_voice_id(audiocpp_request * request, const 
 namespace {
 
 rt::StyleCondition & mutable_style(audiocpp_request * request) {
+    request->seed_revision.reset();
     if (!request->request.voice.has_value()) request->request.voice = rt::VoiceCondition{};
     if (!request->request.voice->style.has_value()) request->request.voice->style = rt::StyleCondition{};
     return *request->request.voice->style;
@@ -846,6 +1205,7 @@ audiocpp_status audiocpp_request_add_artifact(audiocpp_request * request,
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "payload is null but payload_bytes > 0");
     }
     return guard([&] {
+        request->seed_revision.reset();
         rt::VoiceArtifact artifact;
         artifact.kind = to_artifact_kind(kind);
         artifact.id = id;
@@ -870,6 +1230,7 @@ audiocpp_status audiocpp_request_set_artifact_meta(audiocpp_request * request,
         return fail(AUDIOCPP_ERR_OUT_OF_RANGE, "artifact index out of range");
     }
     return guard([&] {
+        request->seed_revision.reset();
         request->request.input_artifacts[index].meta[key] = value;
         return AUDIOCPP_OK;
     });
@@ -880,6 +1241,7 @@ audiocpp_status audiocpp_request_set_option(audiocpp_request * request, const ch
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "request, key and value must be non-null");
     }
     return guard([&] {
+        request->seed_revision.reset();
         request->request.options[key] = value;
         return AUDIOCPP_OK;
     });
@@ -903,6 +1265,7 @@ audiocpp_status audiocpp_request_set_option_array(audiocpp_request * request,
         }
     }
     return guard([&] {
+        request->seed_revision.reset();
         std::vector<std::string> copied;
         copied.reserve(count);
         for (size_t i = 0; i < count; ++i) {
@@ -953,6 +1316,26 @@ audiocpp_status audiocpp_result_text(const audiocpp_result * result,
     assign_out(out_text, result->result.text_output->text);
     assign_out(out_language, result->result.text_output->language);
     return AUDIOCPP_OK;
+}
+
+audiocpp_status audiocpp_result_custom_schema(const audiocpp_result * result,
+                                              const char ** out_schema,
+                                              const char ** out_data) {
+    if (result == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "result must be non-null");
+    }
+    if (!result->result.custom_schema_output.has_value()) {
+        return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "result carries no custom schema output");
+    }
+    return guard([&] {
+        const auto & output = *result->result.custom_schema_output;
+        if (out_data != nullptr && !result->custom_schema_json.has_value()) {
+            result->custom_schema_json = engine::io::json::stringify(output.data);
+        }
+        assign_out(out_schema, output.schema);
+        if (out_data != nullptr) assign_out(out_data, *result->custom_schema_json);
+        return AUDIOCPP_OK;
+    });
 }
 
 size_t audiocpp_result_segment_count(const audiocpp_result * result) {
@@ -1153,12 +1536,34 @@ audiocpp_status audiocpp_stream_policy(const audiocpp_session * session,
     });
 }
 
+audiocpp_status audiocpp_stream_set_event_callback(audiocpp_session * session,
+                                                   audiocpp_stream_event_callback callback,
+                                                   void * user_data) {
+    if (session == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "session must be non-null");
+    }
+    { const audiocpp_status s = require_streaming(session); if (s != AUDIOCPP_OK) return s; }
+    return guard([&] {
+        if (callback != nullptr) {
+            session->streaming().set_stream_event_sink([callback, user_data](const rt::StreamEvent & event) {
+                rt::StreamEvent copy = event;
+                auto wrapped = wrap_event(std::move(copy));
+                callback(wrapped.get(), user_data);
+            });
+        } else {
+            session->streaming().set_stream_event_sink({});
+        }
+        return AUDIOCPP_OK;
+    });
+}
+
 audiocpp_status audiocpp_stream_start(audiocpp_session * session, const audiocpp_request * request) {
     if (session == nullptr) {
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "session must be non-null");
     }
     { const audiocpp_status s = require_streaming(session); if (s != AUDIOCPP_OK) return s; }
     return guard([&] {
+        RequestSeedScope seed(*session, request);
         const rt::TaskRequest empty;
         const auto & task_request = request != nullptr ? request->request : empty;
         session->session->prepare(rt::build_preparation_request(task_request));
@@ -1231,6 +1636,7 @@ audiocpp_status audiocpp_stream_reset(audiocpp_session * session) {
     }
     { const audiocpp_status s = require_streaming(session); if (s != AUDIOCPP_OK) return s; }
     return guard([&] {
+        session->prepared_seed.reset();
         session->streaming().reset();
         return AUDIOCPP_OK;
     });

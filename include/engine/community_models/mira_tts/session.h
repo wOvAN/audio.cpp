@@ -1,6 +1,9 @@
 #pragma once
 
 #include "engine/community_models/mira_tts/assets.h"
+#include "engine/framework/audio/utilities/flashsr.h"
+#include "engine/framework/codecs/dac_autoencoder_runtime.h"
+#include <chrono>
 #include "engine/framework/model_spec/metadata.h"
 #include "engine/framework/runtime/cache_slots.h"
 #include "engine/framework/runtime/model.h"
@@ -20,7 +23,6 @@ class MiraPromptBuilder;
 class MiraEcapaPerceiverEncoder;
 class MiraQwen2Generator;
 class MiraConvNeXtAcousticProcessor;
-class MiraSnakeConvDecoder;
 
 class MiraTTSOfflineSession final : public runtime::RuntimeSessionBase,
                                     public runtime::IOfflineVoiceTaskSession,
@@ -80,7 +82,8 @@ private:
     std::unique_ptr<MiraEcapaPerceiverEncoder> speaker_encoder_;
     std::unique_ptr<MiraQwen2Generator> generator_;
     std::unique_ptr<MiraConvNeXtAcousticProcessor> processor_;
-    std::unique_ptr<MiraSnakeConvDecoder> decoder_;
+    std::unique_ptr<codecs::DacAutoencoderRuntime> decoder_;
+    audio::FlashSrModel upsampler_;
     runtime::CacheSlots<ReferenceCacheKey, std::vector<int32_t>, ReferenceCacheKeyEqual>
         reference_cache_;
     std::optional<std::vector<int32_t>> uncached_context_codes_;
@@ -90,6 +93,7 @@ private:
     std::optional<MiraGenerationOptions> streaming_generation_;
     runtime::StreamEventCallback stream_sink_;
     size_t streaming_chunk_index_ = 0;
+    std::chrono::steady_clock::time_point stream_wall_start_{};
     bool streaming_started_ = false;
 };
 

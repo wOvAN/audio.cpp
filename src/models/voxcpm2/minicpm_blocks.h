@@ -4,6 +4,7 @@
 
 #include "engine/framework/core/execution_context.h"
 #include "engine/framework/modules/activation_modules.h"
+#include "engine/framework/modules/attention/grouped_query_attention.h"
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/lookup_modules.h"
 #include "engine/framework/modules/norm_modules.h"
@@ -25,6 +26,22 @@ namespace {
 namespace binding = engine::modules::binding;
 
 constexpr size_t kDefaultGraphNodes = 65536;
+
+// A per-call graph input. On CUDA it goes up on the backend stream, ahead of
+// the graph compute that follows in stream order (ggml_backend_tensor_set
+// copies on cudaStreamPerThread and waits for it); the compute synchronizes
+// before the caller can change or free the host data. Other backends keep the
+// synchronous upload.
+[[maybe_unused]] void upload_step_input(const VoxCPM2WeightsRuntime &weights,
+                                        ggml_tensor *tensor, const void *data,
+                                        size_t offset, size_t size) {
+  if (weights.queue_uploads()) {
+    ggml_backend_tensor_set_async(weights.backend(), tensor, data, offset,
+                                  size);
+  } else {
+    ggml_backend_tensor_set(tensor, data, offset, size);
+  }
+}
 
 struct GgmlContextDeleter {
   void operator()(ggml_context *ctx) const noexcept {
@@ -49,26 +66,7 @@ engine::core::TensorValue reshape_heads(engine::core::ModuleBuildContext &ctx,
           {input.shape.dims[0], input.shape.dims[1], heads, dim}));
 }
 
-engine::core::TensorValue
-repeat_kv_heads(engine::core::ModuleBuildContext &ctx,
-                const engine::core::TensorValue &input, int64_t repeats) {
-  if (repeats == 1) {
-    return input;
-  }
-  std::vector<engine::core::TensorValue> heads;
-  heads.reserve(static_cast<size_t>(input.shape.dims[1] * repeats));
-  for (int64_t head = 0; head < input.shape.dims[1]; ++head) {
-    auto one = engine::modules::SliceModule({1, head, 1}).build(ctx, input);
-    for (int64_t rep = 0; rep < repeats; ++rep) {
-      heads.push_back(one);
-    }
-  }
-  auto output = heads.front();
-  for (size_t i = 1; i < heads.size(); ++i) {
-    output = engine::modules::ConcatModule({1}).build(ctx, output, heads[i]);
-  }
-  return output;
-}
+using engine::modules::repeat_kv_heads;
 
 engine::core::TensorValue scale_tensor(engine::core::ModuleBuildContext &ctx,
                                        const engine::core::TensorValue &input,
@@ -164,18 +162,41 @@ minicpm_layer(engine::core::ModuleBuildContext &ctx,
   auto hidden = engine::modules::RMSNormModule(
                     {config.hidden_size, config.rms_norm_eps, true, false})
                     .build(ctx, input, layer.input_norm);
-  auto q = engine::modules::LinearModule(
-               binding::linear_config(config.hidden_size,
-                                      config.num_attention_heads * dim, false))
-               .build(ctx, hidden, layer.q_proj);
-  auto k = engine::modules::LinearModule(
-               binding::linear_config(config.hidden_size,
-                                      config.num_key_value_heads * dim, false))
-               .build(ctx, hidden, layer.k_proj);
-  auto v = engine::modules::LinearModule(
-               binding::linear_config(config.hidden_size,
-                                      config.num_key_value_heads * dim, false))
-               .build(ctx, hidden, layer.v_proj);
+  engine::core::TensorValue q, k, v;
+  if (layer.qkv_proj) {
+    auto packed = engine::modules::LinearModule(
+                      binding::linear_config(config.hidden_size,
+                                             (config.num_attention_heads +
+                                              2 * config.num_key_value_heads) *
+                                                 dim,
+                                             false))
+                      .build(ctx, hidden, *layer.qkv_proj);
+    const auto axis = static_cast<int>(hidden.shape.rank - 1);
+    q = engine::modules::SliceModule(
+            {axis, 0, config.num_attention_heads * dim})
+            .build(ctx, packed);
+    k = engine::modules::SliceModule({axis, config.num_attention_heads * dim,
+                                      config.num_key_value_heads * dim})
+            .build(ctx, packed);
+    v = engine::modules::SliceModule(
+            {axis,
+             (config.num_attention_heads + config.num_key_value_heads) * dim,
+             config.num_key_value_heads * dim})
+            .build(ctx, packed);
+  } else {
+    q = engine::modules::LinearModule(
+            binding::linear_config(config.hidden_size,
+                                   config.num_attention_heads * dim, false))
+            .build(ctx, hidden, layer.q_proj);
+    k = engine::modules::LinearModule(
+            binding::linear_config(config.hidden_size,
+                                   config.num_key_value_heads * dim, false))
+            .build(ctx, hidden, layer.k_proj);
+    v = engine::modules::LinearModule(
+            binding::linear_config(config.hidden_size,
+                                   config.num_key_value_heads * dim, false))
+            .build(ctx, hidden, layer.v_proj);
+  }
   q = apply_minicpm_rope(ctx,
                          reshape_heads(ctx, q, config.num_attention_heads, dim),
                          positions, weights);
@@ -219,15 +240,31 @@ minicpm_layer(engine::core::ModuleBuildContext &ctx,
   hidden = engine::modules::RMSNormModule(
                {config.hidden_size, config.rms_norm_eps, true, false})
                .build(ctx, x, layer.post_norm);
-  auto gate = engine::modules::LinearModule(
-                  binding::linear_config(config.hidden_size,
-                                         config.intermediate_size, false))
-                  .build(ctx, hidden, layer.gate_proj);
-  gate = engine::modules::SiluModule{}.build(ctx, gate);
-  auto up = engine::modules::LinearModule(
-                binding::linear_config(config.hidden_size,
-                                       config.intermediate_size, false))
-                .build(ctx, hidden, layer.up_proj);
+  engine::core::TensorValue gate, up;
+  if (layer.gate_up_proj) {
+    auto packed =
+        engine::modules::LinearModule(
+            binding::linear_config(config.hidden_size,
+                                   2 * config.intermediate_size, false))
+            .build(ctx, hidden, *layer.gate_up_proj);
+    const auto axis = static_cast<int>(hidden.shape.rank - 1);
+    gate = engine::modules::SliceModule({axis, 0, config.intermediate_size})
+               .build(ctx, packed);
+    up = engine::modules::SliceModule(
+             {axis, config.intermediate_size, config.intermediate_size})
+             .build(ctx, packed);
+    gate = engine::modules::SiluModule{}.build(ctx, gate);
+  } else {
+    gate = engine::modules::LinearModule(
+               binding::linear_config(config.hidden_size,
+                                      config.intermediate_size, false))
+               .build(ctx, hidden, layer.gate_proj);
+    gate = engine::modules::SiluModule{}.build(ctx, gate);
+    up = engine::modules::LinearModule(
+             binding::linear_config(config.hidden_size,
+                                    config.intermediate_size, false))
+             .build(ctx, hidden, layer.up_proj);
+  }
   auto gated = engine::modules::MulModule{}.build(ctx, gate, up);
   auto ff = engine::modules::LinearModule(
                 binding::linear_config(config.intermediate_size,

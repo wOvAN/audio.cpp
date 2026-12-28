@@ -90,6 +90,37 @@ selects the language family:
 The request language must match the selected voice. For example, use
 `--language zh` with `zf_*` or `zm_*` voices.
 
+### Voice Blending
+
+Use `af_heart+af_bella` for equal weights, or `af_heart(1)+jf_alpha(0.5)`
+for a weighted blend. Weights are finite, nonnegative, and normalized by their
+sum, which must be positive. Blending averages voice style embeddings, not WAVs.
+The first voice selects the phonemizer language, including cross-language blends;
+an explicit language must match that first voice.
+
+```bash
+audiocpp_cli --task tts --family kokoro_tts \
+  --model models/Kokoro-82M-GGUF/kokoro-82m-q8_0.gguf --backend metal \
+  --voice-id 'af_heart(1)+jf_alpha(0.5)' \
+  --text "Hello, testing combined Kokoro voices." --out blended.wav
+```
+
+The same expression works through `--request-option voice_id=...` or the
+`voice` field of `/v1/audio/speech`, with existing GGUFs:
+
+```json
+{
+  "model": "kokoro-audiocpp",
+  "input": "Hello, testing combined Kokoro voices.",
+  "voice": "af_heart(1)+jf_alpha(0.5)",
+  "response_format": "wav",
+  "speed": 1
+}
+```
+
+MP3 output uses the existing optional `mp3_encode`
+[server frontend](../../app/server/api.md).
+
 ## Runtime Resources
 
 The release GGUF includes model weights, config, vocabulary, all voice packs,
@@ -113,10 +144,10 @@ package.
 | Option | Values | Default | Meaning |
 |---|---|---:|---|
 | `--language` | language code | voice prefix | Language selection precedence: voice-style language, transcript language (CLI --language), request-option language, then voice prefix. Must match the selected voice. |
-| `--voice-id` | voice ID listed above | `af_heart` | Built-in voice pack. |
+| `--voice-id` | voice ID or blend expression | `af_heart` | Built-in voice pack or normalized blend. |
 | `--seed` | integer | random | Decoder noise seed for the current request; omitted requests choose a fresh random seed. |
 | `--speaking-rate` | positive float | `1.0` | Speech speed multiplier. |
-| `--text-chunk-size` | integer chars | `240` | Long-form chunk size. |
+| `--text-chunk-size` | integer chars | `240`; `100` for Chinese and Japanese | Long-form chunk size. Chinese and Japanese chunks phonemize to more symbols per character and must stay under the 510-symbol input limit. |
 
 ## Request Options (use with `--request-option`)
 
@@ -124,11 +155,29 @@ package.
 
 | Option | Values | Default | Meaning |
 |---|---|---:|---|
-| `voice_id` | packaged voice ID | `af_heart` | Built-in voice pack, also selectable with `--voice-id`. |
+| `voice_id` | packaged voice ID or blend expression | `af_heart` | Built-in voice pack or normalized blend, also selectable with `--voice-id`. |
 | `language` | language code | voice prefix | Language selection precedence: voice-style language, transcript language (CLI --language), request-option language, then voice prefix. Must match the selected voice. |
 | `seed` | integer | random | Decoder noise seed for the current request; omitted requests choose a fresh random seed. |
 | `speed` | positive float | `1.0` | Speech speed multiplier; default 1.0. Must be finite and positive. |
-| `text_chunk_size` | integer chars | `240` | Long-form chunk size. |
+| `phoneme_rules` | JSON array encoded as a string | none | Ordered `{pattern, replacement}` regex rules for generated English phonemes. Supplied phonemes bypass rewriting. |
+| `text_chunk_size` | integer chars | `240`; `100` for Chinese and Japanese | Long-form chunk size. |
+
+To add secondary stress to unstressed standalone “I” in phrases such as “I foo.”:
+
+```bash
+build/debug/bin/audiocpp_cli --task tts --family kokoro_tts --model "$MODEL" \
+  --voice-id af_kore --language en-us --backend cpu --threads 8 --seed 42 \
+  --text 'I foo.' \
+  --request-option 'phoneme_rules=[{"pattern":"(^|\\s)I(?=\\s|$)","replacement":"$1ˌI"}]' \
+  --out i.wav --log
+```
+
+Rules use ECMAScript regex syntax and `$1`, `$2`, etc. for capture replacements.
+The example matches only an unstressed `I` between whitespace or string boundaries;
+existing stress and longer words stay unchanged. Users can supply additional rules
+or different boundaries. Omitting the option preserves the default pronunciation.
+Malformed JSON and invalid regex patterns produce errors. Existing GGUF packages
+work without repacking.
 
 ## Session Options (use with `--session-option`)
 
@@ -139,7 +188,7 @@ package.
 | `kokoro_tts.predictor_duration_graph_arena_mb` | positive integer MiB | `384` | Duration predictor host graph-metadata arena. |
 | `kokoro_tts.predictor_text_graph_arena_mb` | positive integer MiB | `256` | Text predictor host graph-metadata arena. |
 | `kokoro_tts.predictor_tail_graph_arena_mb` | positive integer MiB | `640` | Tail predictor host graph-metadata arena. |
-| `kokoro_tts.exec_plan` | JSON object of component plans, encoded as a string | `{}` | Select RKNN with `{"generator":{"impl":"rknn","artifacts":{"main":"/models/generator.rknn"},"params":{"overlap":0,"gain":false}}}`; otherwise keep GGML. Requires `ENGINE_ENABLE_RKNN=ON`; see [component execution plans](../build/rockchip-npu.md#component-execution-plans). |
+| `kokoro_tts.exec_plan` | JSON object of component plans, encoded as a string | `{}` | Select the CPU NEON generator with `{"generator":{"impl":"neon"}}` (`ENGINE_ENABLE_NEON=ON`, AArch64 CPU session). The complete generator uses a NEON execution plan; harmonic conditioning and iSTFT are unchanged. Select RKNN with `{"generator":{"impl":"rknn","artifacts":{"main":"/models/generator.rknn"},"params":{"overlap":0,"gain":false}}}` (`ENGINE_ENABLE_RKNN=ON`); see [component execution plans](../build/rockchip-npu.md#component-execution-plans). Default retains GGML. |
 
 The RKNN generator accepts these fields inside the plan's `generator.params` object, not as
 separate session options. GGML accepts no parameters.
@@ -183,7 +232,7 @@ RSS. The producer, the runtime and the engine contract carry no code for it.
 Convert from the official `hexgrad/Kokoro-82M` source checkout:
 
 ```bash
-python tools/models/prepare_kokoro_gguf.py \
+python tools/gguf/kokoro_tts_convert.py \
   --source /path/to/Kokoro-82M \
   --output-dir /path/to/Kokoro-82M-GGUF \
   --type both \
@@ -193,7 +242,7 @@ python tools/models/prepare_kokoro_gguf.py \
 For a fully bundled local multilingual package with eSpeak data and UniDic:
 
 ```bash
-python tools/models/prepare_kokoro_gguf.py \
+python tools/gguf/kokoro_tts_convert.py \
   --source /path/to/Kokoro-82M \
   --output-dir /path/to/Kokoro-82M-GGUF \
   --type both \

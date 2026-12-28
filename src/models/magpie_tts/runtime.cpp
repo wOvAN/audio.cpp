@@ -207,7 +207,7 @@ TransformerWeights load_transformer(
             storage_type));
     }
     weights.position_embedding =
-        store.load_tensor(source, prefix + ".position_embeddings.weight", storage_type, {max_pos, hidden});
+        store.load_f32_tensor(source, prefix + ".position_embeddings.weight", {max_pos, hidden});
     if (source.has_tensor(prefix + ".norm_out.weight")) {
         weights.norm_out = modules::NormWeights{store.load_f32_tensor(source, prefix + ".norm_out.weight", {hidden}), std::nullopt};
     }
@@ -735,7 +735,7 @@ struct MagpieTTSRuntime::Impl {
                 throw std::runtime_error("MagpieTTS decoder cross-cache conditioning shape mismatch");
             }
 
-            ggml_init_params params{64ull * 1024ull * 1024ull, nullptr, true};
+            ggml_init_params params{32ull * 1024ull * 1024ull, nullptr, true};
             ctx_.reset(ggml_init(params));
             if (ctx_ == nullptr) {
                 throw std::runtime_error("MagpieTTS failed to create decoder cross-cache graph context");
@@ -826,7 +826,7 @@ struct MagpieTTSRuntime::Impl {
             const int64_t hidden = config.embedding_dim;
             const int64_t stacked = config.audio_codebooks * config.frame_stacking_factor;
             const int64_t head_dim = hidden / config.local_heads;
-            ggml_init_params params{256ull * 1024ull * 1024ull, nullptr, true};
+            ggml_init_params params{64ull * 1024ull * 1024ull, nullptr, true};
             ctx_.reset(ggml_init(params));
             if (ctx_ == nullptr) {
                 throw std::runtime_error("MagpieTTS failed to create local transformer graph context");
@@ -874,6 +874,7 @@ struct MagpieTTSRuntime::Impl {
                 ggml_build_forward_expand(graph, logits.tensor);
                 graphs_[static_cast<size_t>(codebook)] = graph;
             }
+            debug::timing_log_context_reservation("magpie_tts.local_transformer.graph", ctx_.get());
             buffer_ = ggml_backend_alloc_ctx_tensors(ctx_.get(), owner_.backend);
             if (buffer_ == nullptr) {
                 throw std::runtime_error("MagpieTTS failed to allocate local transformer graph");
@@ -1045,8 +1046,12 @@ struct MagpieTTSRuntime::Impl {
             0,
             attention_mask_values.size() * sizeof(ggml_fp16_t));
         const auto start = Clock::now();
-        core::compute_backend_graph(backend, graph);
+        const ggml_status status = core::compute_backend_graph(backend, graph);
         debug::timing_log_scalar("magpie_tts.encoder.graph.compute_ms", debug::elapsed_ms(start));
+        if (status != GGML_STATUS_SUCCESS) {
+            core::release_backend_graph_resources(backend, graph);
+            throw std::runtime_error("MagpieTTS encoder graph compute failed");
+        }
         auto out = read_exact_f32_tensor(
             encoded.tensor,
             static_cast<size_t>(steps * config.embedding_dim),
@@ -1142,8 +1147,12 @@ struct MagpieTTSRuntime::Impl {
             ggml_backend_tensor_set(prior_tensor->tensor, prior_values.data(), 0, prior_values.size() * sizeof(float));
         }
         const auto start = Clock::now();
-        core::compute_backend_graph(backend, graph);
+        const ggml_status status = core::compute_backend_graph(backend, graph);
         const double compute_ms = debug::elapsed_ms(start);
+        if (status != GGML_STATUS_SUCCESS) {
+            core::release_backend_graph_resources(backend, graph);
+            throw std::runtime_error("MagpieTTS decoder graph compute failed");
+        }
         DecoderStepOutput output;
         output.compute_ms = compute_ms;
         output.hidden = read_exact_f32_tensor(
@@ -1187,6 +1196,7 @@ struct MagpieTTSRuntime::Impl {
         const std::vector<float> & dec_hidden,
         const MagpieTTSGenerationOptions & generation,
         uint64_t & sample_call,
+        sampling::HfTorchCpuStream & cpu_stream,
         double & local_compute_ms,
         bool forbid_audio_eos,
         bool force_audio_eos) {
@@ -1229,6 +1239,7 @@ struct MagpieTTSRuntime::Impl {
                 torch_state.policy = &sampling_policy;
                 torch_state.seed = generation.seed;
                 torch_state.call_index = sample_call;
+                torch_state.cpu_stream = &cpu_stream;
                 token = sampling::HfTokenSampler::sample_from_processed_scores(
                     scores,
                     scratch,
@@ -1325,6 +1336,7 @@ struct MagpieTTSRuntime::Impl {
         codes = initial_stack;
         std::vector<float> audio_embedded = embed_audio_stack(initial_stack);
         uint64_t sample_call = 0;
+        sampling::HfTorchCpuStream cpu_stream;
         double decoder_compute_ms = 0.0;
         double local_compute_ms = 0.0;
         AttentionPriorState attention_prior;
@@ -1345,7 +1357,7 @@ struct MagpieTTSRuntime::Impl {
                 step * config.frame_stacking_factor < config.min_generated_frames,
                 config.ignore_finished_sentence_tracking);
             const bool force_eos = attention_prior.should_force_eos(config.ignore_finished_sentence_tracking);
-            auto next = sample_local(decoder.hidden, generation, sample_call, local_compute_ms, forbid_eos, force_eos);
+            auto next = sample_local(decoder.hidden, generation, sample_call, cpu_stream, local_compute_ms, forbid_eos, force_eos);
             auto decoder_argmax = decoder_argmax_tokens(decoder.logits, generation, forbid_eos, force_eos);
             bool hit_eos = false;
             int64_t eos_frame = config.frame_stacking_factor;

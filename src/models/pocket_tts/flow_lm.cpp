@@ -130,6 +130,7 @@ public:
         std::vector<modules::TransformerEncoderBlockWeights> transformer_layers;
         modules::NormWeights out_norm;
         modules::LinearWeights out_eos;
+        std::optional<modules::LinearWeights> z_projection;
         modules::TimedConditionedFlowMLPWeights flow_net;
     };
 
@@ -152,6 +153,7 @@ public:
         }
         weights_.out_norm = weights.flow.out_norm;
         weights_.out_eos = weights.flow.out_eos;
+        weights_.z_projection = weights.flow.z_projection;
         weights_.flow_net = make_flow_net_weights(weights, config);
         const auto & bos = weights.host.bos_emb;
         if (static_cast<int64_t>(bos.size()) != config.latent_size) {
@@ -266,7 +268,7 @@ public:
             core::TensorShape::from_dims({1, 1, 1, cache_steps_ + 1}));
         attention_mask_buffer_ = build_step_attention_mask(0, cache_steps_);
 
-        auto x = modules::LinearModule({config_.latent_size, config_.hidden_size, false}).build(
+        auto x = modules::LinearModule({config_.latent_size, config_.hidden_size, weights.input_linear.bias.has_value()}).build(
             ctx,
             latent_,
             weights.input_linear);
@@ -363,18 +365,24 @@ public:
             ctx,
             condition_last,
             core::TensorShape::from_dims({condition.shape.dims[0], condition.shape.dims[2]}));
-        auto eos = modules::LinearModule({config_.hidden_size, 1, true}).build(
+        if (weights.z_projection.has_value()) {
+            condition_ = modules::LinearModule(modules::LinearConfig{config_.hidden_size, config_.condition_size, weights.z_projection->bias.has_value()})
+                .build(ctx, condition_, *weights.z_projection);
+        }
+        auto eos = modules::LinearModule({config_.condition_size, 1, true}).build(
             ctx,
             condition_,
             weights.out_eos);
         flow_ = modules::TimedConditionedFlowMLPModule({
             config_.latent_size,
             config_.flow_hidden_size,
-            config_.hidden_size,
+            config_.condition_size,
             config_.latent_size,
             config_.flow_depth,
             config_.flow_eps,
             true,
+            config_.time_embedding_plain_rms ? modules::TimestepEmbeddingNorm::Rms
+                                             : modules::TimestepEmbeddingNorm::VarianceRms,
         }).build(ctx, condition_, start_time_, end_time_, noise_, weights.flow_net);
         auto next_latent = modules::ResidualAddModule().build(ctx, noise_, flow_);
         combined_ = modules::ConcatModule({1}).build(ctx, next_latent, eos);
@@ -695,7 +703,10 @@ private:
     }
 
     void compute_graph(ggml_cgraph * graph, ggml_backend_graph_plan_t plan) {
-        engine::core::compute_backend_graph(backend_, graph, plan);
+        const ggml_status status = engine::core::compute_backend_graph(backend_, graph, plan);
+        if (status != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("FlowLM graph compute failed");
+        }
     }
 
     FlowLMConfig config_;

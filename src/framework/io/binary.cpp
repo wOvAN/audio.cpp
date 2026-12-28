@@ -5,6 +5,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <system_error>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -20,6 +21,25 @@
 
 namespace engine::io {
 namespace {
+
+#if defined(_WIN32)
+std::shared_ptr<void> open_read_mapping(const std::filesystem::path & path, size_t & size) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER length {};
+    HANDLE mapping = nullptr;
+    if (GetFileSizeEx(file, &length) && length.QuadPart >= 0 &&
+        static_cast<uint64_t>(length.QuadPart) <= std::numeric_limits<size_t>::max()) {
+        size = static_cast<size_t>(length.QuadPart);
+        if (size != 0) mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    }
+    CloseHandle(file);
+    if (!mapping) return {};
+    return std::shared_ptr<void>(mapping, CloseHandle);
+}
+#endif
 
 template <typename T>
 std::vector<T> read_typed_file(const std::filesystem::path & path) {
@@ -158,49 +178,27 @@ BinaryBlob read_binary_blob(const std::filesystem::path & path, bool require_map
         }
     }
 #elif defined(_WIN32)
-    const HANDLE file = CreateFileW(
-        path.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER file_size {};
-        if (GetFileSizeEx(file, &file_size) != 0 &&
-            file_size.QuadPart >= 0 &&
-            static_cast<unsigned long long>(file_size.QuadPart) <=
-                static_cast<unsigned long long>(
-                    std::numeric_limits<size_t>::max())) {
-            const size_t size = static_cast<size_t>(file_size.QuadPart);
-            if (size == 0) {
-                CloseHandle(file);
-                return BinaryBlob();
-            }
-            const HANDLE mapping = CreateFileMappingW(
-                file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-            if (mapping != nullptr) {
-                const void * mapped = MapViewOfFile(
-                    mapping, FILE_MAP_READ, 0, 0, 0);
-                CloseHandle(mapping);
-                CloseHandle(file);
-                if (mapped != nullptr) {
-                    return BinaryBlob(
-                        static_cast<const std::byte *>(mapped), size);
-                }
-            } else {
-                CloseHandle(file);
-            }
-        } else {
-            CloseHandle(file);
+    size_t mapped_size = std::numeric_limits<size_t>::max();
+    if (const auto mapping = open_read_mapping(path, mapped_size)) {
+        if (const void * mapped = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0)) {
+            return BinaryBlob(static_cast<const std::byte *>(mapped), mapped_size);
         }
     }
+    if (mapped_size == 0) return BinaryBlob();
 #endif
     if (require_mapping) {
         throw std::runtime_error("failed to memory-map binary file: " + path.string());
     }
+#ifdef __EMSCRIPTEN__
+    // libc++ otherwise refills this stream just 4 KiB at a time. Each refill
+    // of a WORKERFS file crosses the browser's synchronous FileReader API.
+    std::vector<char> read_buffer(1024u * 1024u);
+    std::ifstream input;
+    input.rdbuf()->pubsetbuf(read_buffer.data(), static_cast<std::streamsize>(read_buffer.size()));
+    input.open(path, std::ios::binary);
+#else
     std::ifstream input(path, std::ios::binary);
+#endif
     if (!input) {
         throw std::runtime_error("failed to open binary file: " + path.string());
     }
@@ -209,12 +207,75 @@ BinaryBlob read_binary_blob(const std::filesystem::path & path, bool require_map
     input.seekg(0, std::ios::beg);
     std::vector<std::byte> bytes(size);
     if (size > 0) {
+#ifdef __EMSCRIPTEN__
+        // Browser file readers cannot materialize a >2 GiB ArrayBuffer in one
+        // read. Keep each read bounded, including with the WASM64 address space.
+        constexpr size_t chunk_bytes = 64u * 1024u * 1024u;
+        for (size_t offset = 0; offset < size && input; ) {
+            const size_t count = std::min(chunk_bytes, size - offset);
+            input.read(reinterpret_cast<char *>(bytes.data() + offset), static_cast<std::streamsize>(count));
+            offset += count;
+        }
+#else
         input.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(size));
+#endif
         if (!input) {
             throw std::runtime_error("failed to read binary file: " + path.string());
         }
     }
     return BinaryBlob(std::move(bytes));
+}
+
+BinaryRangeFile::BinaryRangeFile(const std::filesystem::path & path, Mapping mode) {
+#if defined(_WIN32)
+    if (mode != Mapping::Full) {
+        size_ = std::numeric_limits<size_t>::max();
+        mapping_ = open_read_mapping(path, size_);
+        if (mapping_ || size_ == 0) return;
+    }
+#endif
+    if (mode == Mapping::PerView) {
+        throw std::runtime_error("failed to create per-view file mapping: " + path.string());
+    }
+    blob_ = read_binary_blob(path);
+    size_ = blob_.size();
+}
+
+BinaryRangeFile::View::View(const BinaryRangeFile & file, size_t offset, size_t length)
+    : file_(file), offset_(offset), size_(length) {
+    if (offset > file.size_ || length > file.size_ - offset) {
+        throw std::out_of_range("binary view exceeds file size");
+    }
+    if (length == 0) return;  // A zero-length MapViewOfFile maps to EOF.
+#if defined(_WIN32)
+    if (file.mapping_) {
+        static const size_t granularity = [] {
+            SYSTEM_INFO info {};
+            GetSystemInfo(&info);
+            return static_cast<size_t>(info.dwAllocationGranularity);
+        }();
+        const size_t prefix = offset % granularity;
+        const uint64_t aligned = offset - prefix;
+        base_ = MapViewOfFile(file.mapping_.get(), FILE_MAP_READ,
+            static_cast<DWORD>(aligned >> 32), static_cast<DWORD>(aligned), prefix + length);
+        if (!base_) {
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "MapViewOfFile");
+        }
+        data_ = static_cast<const std::byte *>(base_) + prefix;
+        return;
+    }
+#endif
+    data_ = file.blob_.data() + offset;
+}
+
+BinaryRangeFile::View::~View() {
+#if defined(_WIN32)
+    if (base_) {
+        UnmapViewOfFile(base_);
+        return;
+    }
+#endif
+    file_.blob_.discard_range(offset_, size_);
 }
 
 std::vector<std::byte> read_binary_file(const std::filesystem::path & path) {

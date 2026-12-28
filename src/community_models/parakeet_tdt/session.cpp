@@ -1,15 +1,19 @@
 #include "engine/community_models/parakeet_tdt/session.h"
-#include "engine/community_models/parakeet_tdt/phonon_streaming.h"
+#include "engine/community_models/parakeet_tdt/routing.h"
 
+#include "engine/framework/assets/bundled_assets.h"
 #include "engine/framework/audio/chunking.h"
+#include "engine/framework/runtime/errors.h"
+#include "engine/framework/audio/conversion.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
-#include "engine/models/silero_vad/session.h"
+#include "engine/framework/runtime/registry.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,14 +23,14 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr size_t kDefaultWeightContextBytes = 3072ull * 1024ull * 1024ull;
-constexpr size_t kDefaultEncoderGraphArenaBytes = 1024ull * 1024ull * 1024ull;
-constexpr size_t kDefaultDecoderGraphArenaBytes = 256ull * 1024ull * 1024ull;
-constexpr const char * kFamily = "parakeet_tdt";
+constexpr size_t kDefaultWeightContextBytes = 8ull * 1024ull * 1024ull;
+constexpr size_t kDefaultEncoderGraphArenaBytes = 32ull * 1024ull * 1024ull;
+constexpr size_t kDefaultDecoderGraphArenaBytes = 32ull * 1024ull * 1024ull;
 constexpr float kDefaultCenterDurationSec = 2.0f;
 constexpr float kDefaultLeftContextSec = 10.0f;
 constexpr float kDefaultRightContextSec = 2.0f;
 constexpr float kDefaultAudioChunkThresholdSec = 30.0f;
+constexpr float kDefaultVadChunkDurationSec = 30.0f;
 constexpr float kMinimumPositiveDurationSec = 0.001f;
 
 std::shared_ptr<const ParakeetTDTAssets> require_assets(std::shared_ptr<const ParakeetTDTAssets> assets) {
@@ -51,11 +55,14 @@ void validate_session_option_keys(
     // Older standalone GGUF packages embed a v1 contract that predates native
     // Parakeet VAD wiring. Keep those packages usable while validating the
     // option against current local specs.
-    if (contract.session_option_keys.find("parakeet_tdt.vad_model_path") ==
+    const std::string vad_key = contract.metadata.family + ".vad_model_path";
+    if (contract.session_option_keys.find(vad_key) ==
         contract.session_option_keys.end()) {
-        validation_options.options.erase("parakeet_tdt.vad_model_path");
+        validation_options.options.erase(vad_key);
     }
-    const std::string family_prefix = std::string(kFamily) + ".";
+    // Validated by the offline session; older embedded GGUF specs lack this key.
+    validation_options.options.erase(contract.metadata.family + ".long_form_strategy");
+    const std::string family_prefix = contract.metadata.family + ".";
     for (const auto & [key, _] : validation_options.options) {
         if (key.rfind(family_prefix, 0) == 0 &&
             contract.session_option_keys.find(key) == contract.session_option_keys.end()) {
@@ -102,9 +109,9 @@ std::unordered_map<std::string, std::string> normalize_request_options(
     return options;
 }
 
-bool use_flash_attention(const runtime::SessionOptions & options) {
+bool use_flash_attention(const runtime::SessionOptions & options, const std::string & prefix) {
     const auto value =
-        runtime::find_option(options.options, {"parakeet_tdt.perf_mode"}).value_or("off");
+        runtime::find_option(options.options, {prefix + "perf_mode"}).value_or("off");
     if (value == "off") {
         return false;
     }
@@ -112,19 +119,19 @@ bool use_flash_attention(const runtime::SessionOptions & options) {
         return true;
     }
     throw std::runtime_error(
-        "parakeet_tdt.perf_mode must be 'off' or 'flash_attention'");
+        prefix + "perf_mode must be 'off' or 'flash_attention'");
 }
 
 engine::assets::TensorStorageType option_weight_type(
     const runtime::SessionOptions & options,
-    const char * key,
+    const std::string & key,
     engine::assets::TensorStorageType fallback) {
     const auto it = options.options.find(key);
     if (it == options.options.end()) { return fallback; }
     return engine::assets::parse_tensor_storage_type(it->second);
 }
 
-void validate_matmul_weight_storage(engine::assets::TensorStorageType storage_type, const char * option_name) {
+void validate_matmul_weight_storage(engine::assets::TensorStorageType storage_type, std::string_view option_name) {
     if (storage_type == engine::assets::TensorStorageType::Native ||
         storage_type == engine::assets::TensorStorageType::F32 ||
         storage_type == engine::assets::TensorStorageType::F16 ||
@@ -133,7 +140,7 @@ void validate_matmul_weight_storage(engine::assets::TensorStorageType storage_ty
     throw std::runtime_error(std::string(option_name) + " supports only native, f32, f16, bf16, and q8_0");
 }
 
-void validate_conv_weight_storage(engine::assets::TensorStorageType storage_type, const char * option_name) {
+void validate_conv_weight_storage(engine::assets::TensorStorageType storage_type, std::string_view option_name) {
     if (storage_type == engine::assets::TensorStorageType::Native ||
         storage_type == engine::assets::TensorStorageType::F32 ||
         storage_type == engine::assets::TensorStorageType::F16) { return; }
@@ -155,7 +162,7 @@ int64_t frontend_frames_for_samples(
 
 float duration_option(
     const runtime::SessionOptions& options,
-    const char* key,
+    std::string_view key,
     float fallback,
     float minimum) {
     const float value = runtime::parse_finite_float_option(options.options, {key}).value_or(fallback);
@@ -166,63 +173,81 @@ float duration_option(
     return value;
 }
 
-void validate_duration_contract_options(const runtime::SessionOptions& options) {
+void validate_duration_contract_options(const runtime::SessionOptions& options, const std::string & prefix) {
     (void)duration_option(
         options,
-        "parakeet_tdt.audio_chunk_duration_sec",
+        prefix + "audio_chunk_duration_sec",
         kDefaultCenterDurationSec,
         kMinimumPositiveDurationSec);
     (void)duration_option(
         options,
-        "parakeet_tdt.left_context_sec",
+        prefix + "left_context_sec",
         kDefaultLeftContextSec,
         0.f);
     (void)duration_option(
         options,
-        "parakeet_tdt.right_context_sec",
+        prefix + "right_context_sec",
         kDefaultRightContextSec,
         0.f);
     (void)duration_option(
         options,
-        "parakeet_tdt.audio_chunk_threshold_sec",
+        prefix + "audio_chunk_threshold_sec",
         kDefaultAudioChunkThresholdSec,
         kMinimumPositiveDurationSec);
 }
 
-std::string offline_mode_option(const runtime::SessionOptions& options) {
+std::string offline_mode_option(const runtime::SessionOptions& options, const std::string & prefix) {
     const auto value =
-        runtime::find_option(options.options, {"parakeet_tdt.offline_mode"})
+        runtime::find_option(options.options, {prefix + "offline_mode"})
             .value_or("full_context");
     if (value != "full_context" && value != "long_form" && value != "auto") {
         throw std::runtime_error(
-            "parakeet_tdt.offline_mode must be 'full_context', 'long_form', or 'auto'");
+            prefix + "offline_mode must be 'full_context', 'long_form', or 'auto'");
     }
     return value;
 }
 
-std::string streaming_attention_mode_option(const runtime::SessionOptions& options) {
+std::string streaming_attention_mode_option(const runtime::SessionOptions& options, const std::string & prefix) {
     const auto value =
-        runtime::find_option(options.options, {"parakeet_tdt.streaming_attention_mode"})
+        runtime::find_option(options.options, {prefix + "streaming_attention_mode"})
             .value_or("full_context");
     if (value != "full_context") {
         throw std::runtime_error(
-            "parakeet_tdt.streaming_attention_mode currently supports only 'full_context'");
+            prefix + "streaming_attention_mode currently supports only 'full_context'");
     }
     return value;
 }
 
 std::filesystem::path default_vad_model_path() {
-    return std::filesystem::path("assets") / "framework" / "models" / "silero_vad";
+    return engine::assets::resolve_bundled_asset(std::filesystem::path("assets") / "framework" / "models" / "silero_vad");
 }
 
-void validate_enum_contract_options(const runtime::SessionOptions& options) {
-    (void)offline_mode_option(options);
-    (void)streaming_attention_mode_option(options);
+void validate_enum_contract_options(const runtime::SessionOptions& options, const std::string & prefix) {
+    (void)offline_mode_option(options, prefix);
+    (void)streaming_attention_mode_option(options, prefix);
 }
 
 int64_t seconds_to_samples(float seconds, int sample_rate) {
     return static_cast<int64_t>(std::llround(
         static_cast<double>(seconds) * static_cast<double>(sample_rate)));
+}
+
+float resolve_vad_chunk_seconds(
+    const std::unordered_map<std::string, std::string> & request_options,
+    const std::unordered_map<std::string, std::string> & session_options,
+    int sample_rate) {
+    auto duration = engine::audio::parse_audio_chunk_seconds_override(request_options);
+    if (!duration) {
+        duration = engine::audio::parse_audio_chunk_seconds_override(session_options);
+    }
+    const float seconds = duration.value_or(kDefaultVadChunkDurationSec);
+    if (!std::isfinite(seconds) || seconds < kMinimumPositiveDurationSec) {
+        throw runtime::InvalidRequestError("Parakeet TDT audio_chunk_duration_sec must be finite and at least 0.001");
+    }
+    if (static_cast<double>(seconds) * sample_rate >= static_cast<double>(std::numeric_limits<int64_t>::max())) {
+        throw runtime::InvalidRequestError("Parakeet TDT audio_chunk_duration_sec is too large");
+    }
+    return seconds;
 }
 
 }  // namespace
@@ -236,15 +261,16 @@ ParakeetTDTSessionBase::ParakeetTDTSessionBase(
       task_(task),
       assets_(require_assets(std::move(assets))),
       contract_(require_contract(std::move(contract))),
-      weight_context_bytes_(runtime::parse_size_mb_option(options.options, {"parakeet_tdt.weight_context_mb"}, kDefaultWeightContextBytes)),
-      encoder_graph_arena_bytes_(runtime::parse_size_mb_option(options.options, {"parakeet_tdt.encoder_graph_arena_mb"}, kDefaultEncoderGraphArenaBytes)),
-      decoder_graph_arena_bytes_(runtime::parse_size_mb_option(options.options, {"parakeet_tdt.decoder_graph_arena_mb"}, kDefaultDecoderGraphArenaBytes)),
+      option_prefix_(contract_->metadata.family + "."),
+      weight_context_bytes_(runtime::parse_size_mb_option(options.options, {option_prefix_ + "weight_context_mb"}, kDefaultWeightContextBytes)),
+      encoder_graph_arena_bytes_(runtime::parse_size_mb_option(options.options, {option_prefix_ + "encoder_graph_arena_mb"}, kDefaultEncoderGraphArenaBytes)),
+      decoder_graph_arena_bytes_(runtime::parse_size_mb_option(options.options, {option_prefix_ + "decoder_graph_arena_mb"}, kDefaultDecoderGraphArenaBytes)),
       matmul_weight_storage_type_(option_weight_type(
           options,
-          "parakeet_tdt.matmul_weight_type",
-          option_weight_type(options, "parakeet_tdt.weight_type", engine::assets::TensorStorageType::Native))),
-      conv_weight_storage_type_(option_weight_type(options, "parakeet_tdt.conv_weight_type", engine::assets::TensorStorageType::Native)),
-      encoder_flash_attention_(use_flash_attention(options)),
+          option_prefix_ + "matmul_weight_type",
+          option_weight_type(options, option_prefix_ + "weight_type", engine::assets::TensorStorageType::Native))),
+      conv_weight_storage_type_(option_weight_type(options, option_prefix_ + "conv_weight_type", engine::assets::TensorStorageType::Native)),
+      encoder_flash_attention_(use_flash_attention(options, option_prefix_)),
       frontend_(assets_) {
     if (task_.task != runtime::VoiceTaskKind::Asr) {
         throw std::runtime_error("Parakeet TDT only supports VoiceTaskKind::Asr");
@@ -253,11 +279,11 @@ ParakeetTDTSessionBase::ParakeetTDTSessionBase(
         task_.mode != runtime::RunMode::Streaming) {
         throw std::runtime_error("Parakeet TDT supports offline and buffered-streaming sessions");
     }
-    validate_matmul_weight_storage(matmul_weight_storage_type_, "parakeet_tdt.weight_type");
-    validate_conv_weight_storage(conv_weight_storage_type_, "parakeet_tdt.conv_weight_type");
+    validate_matmul_weight_storage(matmul_weight_storage_type_, option_prefix_ + "weight_type");
+    validate_conv_weight_storage(conv_weight_storage_type_, option_prefix_ + "conv_weight_type");
     validate_session_option_keys(options, *contract_);
-    validate_duration_contract_options(options);
-    validate_enum_contract_options(options);
+    validate_duration_contract_options(options, option_prefix_);
+    validate_enum_contract_options(options, option_prefix_);
     weights_ = load_parakeet_weights(
         *assets_,
         execution_context().backend(),
@@ -280,45 +306,29 @@ ParakeetTDTSessionBase::ParakeetTDTSessionBase(
 
 ParakeetTDTSessionBase::~ParakeetTDTSessionBase() = default;
 
-std::string ParakeetTDTSessionBase::family_impl() const { return "parakeet_tdt"; }
+std::string ParakeetTDTSessionBase::family_impl() const { return contract_->metadata.family; }
 runtime::VoiceTaskKind ParakeetTDTSessionBase::task_kind_impl() const { return task_.task; }
 runtime::RunMode ParakeetTDTSessionBase::run_mode_impl() const { return task_.mode; }
 
-ParakeetDecodeOptions ParakeetTDTSessionBase::decode_options_for_request(const runtime::TaskRequest & request) const {
+ParakeetDecodeOptions ParakeetTDTSessionBase::decode_options_for_request(const runtime::TaskRequest & request) const try {
     ParakeetDecodeOptions opts;
     if (const auto value = runtime::parse_i64_option(request.options, {"max_tokens"})) {
-        if (*value < 0) { throw std::runtime_error("Parakeet TDT max_tokens must be non-negative"); }
+        if (*value < 0) { throw runtime::InvalidRequestError("Parakeet TDT max_tokens must be non-negative"); }
         opts.max_tokens = *value;
     }
     if (const auto value = runtime::find_option(request.options, {"keep_language_tags"})) {
         opts.keep_language_tags = runtime::parse_bool_option(*value, "keep_language_tags");
     }
-    const bool phonon = assets_->config.variant == "phonon2";
-    std::optional<std::string> hotwords;
-    if (const auto it = request.options.find("hotwords"); it != request.options.end())
-        hotwords = it->second;
-    const auto array = request.option_arrays.find("hotwords");
-    if (!hotwords && array == request.option_arrays.end() && phonon && request.text_input)
-        hotwords = request.text_input->text;
-    const auto strength = runtime::parse_float_option(request.options, {"hotwords_score"}).value_or(2.f);
-    if (!std::isfinite(strength) || strength < 0 || strength > 100)
-        throw std::runtime_error("Phonon hotwords_score must be between 0 and 100");
-    if (hotwords || array != request.option_arrays.end()) {
-        if (!phonon) throw std::runtime_error("hotwords currently require a Phonon-2 package");
-        std::vector<PhononHotword> terms;
-        if (hotwords) terms = parse_phonon_hotwords(*hotwords);
-        else {
-            engine::io::json::Value::Array entries;
-            for (const auto & word : array->second) entries.push_back(engine::io::json::Value::make_string(word));
-            terms = parse_phonon_hotwords(engine::io::json::stringify(engine::io::json::Value::make_array(std::move(entries))));
-        }
-        if (!terms.empty() && strength > 0) {
-            auto policy = std::make_shared<PhononHotwordAutomaton>(terms, assets_->tokenizer->id_to_token(),
-                static_cast<int32_t>(assets_->config.blank_token_id), strength);
-            if (!policy->empty()) opts.hotwords = std::move(policy);
-        }
+    if (assets_->hotwords) {
+        opts.hotwords = assets_->hotwords->prepare(request);
+    } else if (request.options.count("hotwords") || request.option_arrays.count("hotwords")) {
+        throw runtime::InvalidRequestError("This package does not support hotwords");
     }
     return opts;
+} catch (const std::runtime_error & error) {
+    if (assets_->impl->invalid_request_errors)
+        throw runtime::InvalidRequestError(error.what());
+    throw;
 }
 
 ParakeetTDTOfflineSession::ParakeetTDTOfflineSession(
@@ -331,38 +341,45 @@ ParakeetTDTOfflineSession::ParakeetTDTOfflineSession(
           std::move(options),
           std::move(assets),
           std::move(contract)) {
-    offline_mode_ = offline_mode_option(this->options());
+    offline_mode_ = offline_mode_option(this->options(), option_prefix_);
+    const auto strategy = runtime::find_option(
+        this->options().options, {option_prefix_ + "long_form_strategy"}).value_or("stateful");
+    if (strategy == "stateless") {
+        long_form_strategy_ = LongFormStrategy::Stateless;
+    } else if (strategy != "stateful") {
+        throw std::runtime_error(option_prefix_ + "long_form_strategy must be 'stateful' or 'stateless'");
+    }
     const int sample_rate = assets_->config.frontend.sample_rate;
     center_samples_ = seconds_to_samples(
         duration_option(
             this->options(),
-            "parakeet_tdt.audio_chunk_duration_sec",
+            option_prefix_ + "audio_chunk_duration_sec",
             kDefaultCenterDurationSec,
             kMinimumPositiveDurationSec),
         sample_rate);
     left_context_samples_ = seconds_to_samples(
         duration_option(
             this->options(),
-            "parakeet_tdt.left_context_sec",
+            option_prefix_ + "left_context_sec",
             kDefaultLeftContextSec,
             0.f),
         sample_rate);
     right_context_samples_ = seconds_to_samples(
         duration_option(
             this->options(),
-            "parakeet_tdt.right_context_sec",
+            option_prefix_ + "right_context_sec",
             kDefaultRightContextSec,
             0.f),
         sample_rate);
     auto_full_context_max_samples_ = seconds_to_samples(
         duration_option(
             this->options(),
-            "parakeet_tdt.audio_chunk_threshold_sec",
+            option_prefix_ + "audio_chunk_threshold_sec",
             kDefaultAudioChunkThresholdSec,
             kMinimumPositiveDurationSec),
         sample_rate);
     vad_model_path_ =
-        runtime::find_option(this->options().options, {"parakeet_tdt.vad_model_path"})
+        runtime::find_option(this->options().options, {option_prefix_ + "vad_model_path"})
             .value_or(default_vad_model_path().string());
 }
 
@@ -394,8 +411,10 @@ void ParakeetTDTOfflineSession::prepare(const runtime::SessionPreparationRequest
         (chunk_mode == engine::audio::AudioChunkMode::Auto &&
          (offline_mode_ == "long_form" ||
           (offline_mode_ == "auto" &&
-           request.audio->max_input_samples / std::max(request.audio->channels, 1) >
-               auto_full_context_max_samples_)));
+           // Compare durations at a common rate, matching run() after resampling.
+           static_cast<double>(request.audio->max_input_samples / std::max(request.audio->channels, 1)) *
+                   assets_->config.frontend.sample_rate >
+               static_cast<double>(auto_full_context_max_samples_) * request.audio->sample_rate)));
 
     if (bounded_windows) {
         capacity_samples =
@@ -403,37 +422,30 @@ void ParakeetTDTOfflineSession::prepare(const runtime::SessionPreparationRequest
         capacity_channels = 1;
         capacity_sample_rate = assets_->config.frontend.sample_rate;
 
-        // A vad window is capped at audio_chunk_duration_sec, which is free to
-        // exceed the long-form window: the contexts default to 14s in total and
-        // the chunk duration is settable well past that.
+        // A vad window is capped at audio_chunk_duration_sec (default 30 s),
+        // which is free to exceed the 14 s long-form context window.
         if (chunk_mode == engine::audio::AudioChunkMode::Vad) {
-            auto chunk_seconds =
-                engine::audio::parse_audio_chunk_seconds_override(request.options);
-            if (!chunk_seconds.has_value()) {
-                chunk_seconds =
-                    engine::audio::parse_audio_chunk_seconds_override(this->options().options);
-            }
-            if (chunk_seconds.has_value() && *chunk_seconds > 0.0F) {
-                // The duration is a ceiling on a span, not a promise of one:
-                // spans are cut from the recording, so none can be longer than
-                // the recording is. Sizing from the configured duration alone
-                // built a 600-second graph for a 10-second clip and failed the
-                // encoder's relative-position ceiling on input that fits
-                // comfortably.
-                double window_seconds = static_cast<double>(*chunk_seconds);
-                if (request.audio->sample_rate > 0) {
-                    const double input_seconds =
-                        static_cast<double>(request.audio->max_input_samples /
-                                            std::max(request.audio->channels, 1)) /
-                        static_cast<double>(request.audio->sample_rate);
-                    if (input_seconds > 0.0) {
-                        window_seconds = std::min(window_seconds, input_seconds);
-                    }
+            const float chunk_seconds =
+                resolve_vad_chunk_seconds(request.options, this->options().options, capacity_sample_rate);
+            // The duration is a ceiling on a span, not a promise of one:
+            // spans are cut from the recording, so none can be longer than
+            // the recording is. Sizing from the configured duration alone
+            // built a 600-second graph for a 10-second clip and failed the
+            // encoder's relative-position ceiling on input that fits
+            // comfortably.
+            double window_seconds = static_cast<double>(chunk_seconds);
+            if (request.audio->sample_rate > 0) {
+                const double input_seconds =
+                    static_cast<double>(request.audio->max_input_samples /
+                                        std::max(request.audio->channels, 1)) /
+                    static_cast<double>(request.audio->sample_rate);
+                if (input_seconds > 0.0) {
+                    window_seconds = std::min(window_seconds, input_seconds);
                 }
-                capacity_samples = std::max(
-                    capacity_samples,
-                    seconds_to_samples(static_cast<float>(window_seconds), capacity_sample_rate));
             }
+            capacity_samples = std::max(
+                capacity_samples,
+                seconds_to_samples(static_cast<float>(window_seconds), capacity_sample_rate));
         }
     }
     int64_t frames = frontend_frames_for_samples(
@@ -460,7 +472,7 @@ void ParakeetTDTOfflineSession::prepare(const runtime::SessionPreparationRequest
     }
     decoder_->prepare();
     mark_prepared();
-    debug::timing_log_scalar("parakeet_tdt.prepare_ms", engine::debug::elapsed_ms(prepare_start, Clock::now()));
+    debug::timing_log_scalar(option_prefix_ + "prepare_ms", engine::debug::elapsed_ms(prepare_start, Clock::now()));
 }
 
 runtime::TaskResult ParakeetTDTOfflineSession::run(const runtime::TaskRequest & request) {
@@ -489,35 +501,45 @@ runtime::TaskResult ParakeetTDTOfflineSession::run(const runtime::TaskRequest & 
     decode_options.audio_end_sample = target_samples;
     const auto chunk_mode = engine::audio::parse_audio_chunk_mode(normalized_request.options);
     if (chunk_mode == engine::audio::AudioChunkMode::QuietEnergy) {
-        throw std::runtime_error("Parakeet TDT supports audio_chunk_mode=auto, fixed, vad, or none");
+        throw runtime::InvalidRequestError("Parakeet TDT supports audio_chunk_mode=auto, fixed, vad, or none");
     }
-    if (chunk_mode == engine::audio::AudioChunkMode::Vad) {
-        auto result = run_vad_chunks(*normalized_request.audio_input, normalized_request.options, decode_options);
-        debug::timing_log_scalar(
-            "session.wall_ms",
-            engine::debug::elapsed_ms(wall_start, Clock::now()));
-        return result;
-    }
+    runtime::TaskResult result;
     const bool use_long_form =
         chunk_mode == engine::audio::AudioChunkMode::Fixed ||
         (chunk_mode == engine::audio::AudioChunkMode::Auto &&
          (offline_mode_ == "long_form" ||
           (offline_mode_ == "auto" && target_samples > auto_full_context_max_samples_)));
-    if (use_long_form) {
-        auto result = run_long_form(*normalized_request.audio_input, decode_options);
-        debug::timing_log_scalar(
-            "session.wall_ms",
-            engine::debug::elapsed_ms(wall_start, Clock::now()));
-        return result;
+    if (chunk_mode == engine::audio::AudioChunkMode::Vad) {
+        result = run_vad_chunks(*normalized_request.audio_input, normalized_request.options, decode_options);
+    } else if (use_long_form) {
+        auto & audio = *normalized_request.audio_input;
+        const int sample_rate = assets_->config.frontend.sample_rate;
+        if (audio.sample_rate != sample_rate || audio.channels != 1) {
+            audio.samples = engine::audio::convert_interleaved_audio_to_mono_linear_resampled(
+                audio.samples, audio.sample_rate, audio.channels, sample_rate);
+            audio.sample_rate = sample_rate;
+            audio.channels = 1;
+        }
+        result = long_form_strategy_ == LongFormStrategy::Stateless
+            ? run_independent_windows(audio, decode_options)
+            : run_long_form(audio, decode_options);
+    } else {
+        const auto frontend = frontend_.extract(*normalized_request.audio_input, true);
+        const auto encoded = encoder_->encode(frontend);
+        auto decoded = decoder_->decode(encoded, decode_options);
+        result.text_output = runtime::Transcript{decoded.text, ""};
+        result.word_timestamps = std::move(decoded.word_timestamps);
     }
-
-    const auto frontend = frontend_.extract(*normalized_request.audio_input, true);
-    const auto encoded = encoder_->encode(frontend);
-    auto decoded = decoder_->decode(encoded, decode_options);
-
-    runtime::TaskResult result;
-    result.text_output = runtime::Transcript{decoded.text, ""};
-    result.word_timestamps = std::move(decoded.word_timestamps);
+    // Internal decoding and chunk joins use frontend samples. Public spans use
+    // the original request's clock, including after long-form normalization.
+    if (request.audio_input->sample_rate != assets_->config.frontend.sample_rate) {
+        const double scale = static_cast<double>(request.audio_input->sample_rate) /
+            assets_->config.frontend.sample_rate;
+        for (auto & word : result.word_timestamps) {
+            word.span.start_sample = std::llround(word.span.start_sample * scale);
+            word.span.end_sample = std::llround(word.span.end_sample * scale);
+        }
+    }
     debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start, Clock::now()));
     return result;
 }
@@ -539,7 +561,6 @@ runtime::TaskResult ParakeetTDTOfflineSession::run_long_form(
     std::vector<int32_t> token_frame_indices;
     std::vector<int32_t> token_durations;
     int64_t center_start = 0;
-    int64_t decoded_frame_offset = 0;
     const int64_t total_samples = static_cast<int64_t>(audio.samples.size());
     const int64_t samples_per_frame =
         assets_->config.frontend.hop_length * assets_->config.encoder.subsampling_factor;
@@ -588,7 +609,8 @@ runtime::TaskResult ParakeetTDTOfflineSession::run_long_form(
                 auto decoded = decoder_->decode_incremental(
                     center_encoded,
                     decode_options,
-                    decoded_frame_offset);
+                    // Timestamp against the source clock, not the number of overlapping frames decoded.
+                    window_start / samples_per_frame + local_start_frame);
                 token_ids.insert(
                     token_ids.end(),
                     decoded.token_ids.begin(),
@@ -602,7 +624,6 @@ runtime::TaskResult ParakeetTDTOfflineSession::run_long_form(
                     decoded.durations.begin(),
                     decoded.durations.end());
             }
-            decoded_frame_offset += center_frames;
         }
         center_start = center_end;
     }
@@ -621,6 +642,84 @@ runtime::TaskResult ParakeetTDTOfflineSession::run_long_form(
     return result;
 }
 
+runtime::TaskResult ParakeetTDTOfflineSession::run_independent_windows(
+    const runtime::AudioBuffer& audio,
+    const ParakeetDecodeOptions& options) {
+    if (audio.sample_rate != assets_->config.frontend.sample_rate ||
+        audio.channels != 1) {
+        throw std::runtime_error(
+            "Parakeet TDT long-form mode requires mono 16 kHz audio");
+    }
+    if (audio.samples.empty()) {
+        throw std::runtime_error("Parakeet TDT long-form mode requires non-empty audio");
+    }
+
+    const int64_t total_samples = static_cast<int64_t>(audio.samples.size());
+    const int64_t samples_per_frame =
+        assets_->config.frontend.hop_length * assets_->config.encoder.subsampling_factor;
+    std::vector<int32_t> token_ids;
+    std::vector<int32_t> token_frame_indices;
+    std::vector<int32_t> token_durations;
+    int64_t center_start = 0;
+
+    while (center_start < total_samples) {
+        // NeMo joins a tail shorter than two encoder frames to the last chunk.
+        const int64_t center_end = total_samples - (center_start + center_samples_) < 2 * samples_per_frame
+            ? total_samples : center_start + center_samples_;
+        const int64_t window_start =
+            std::max<int64_t>(0, center_start - left_context_samples_);
+        const int64_t window_end =
+            std::min(total_samples, center_end + right_context_samples_);
+        auto window = engine::audio::slice_audio_buffer(audio, {window_start, window_end});
+        const auto features = frontend_.extract(window, true);
+        const auto encoded = encoder_->encode(features);
+
+        // Offline long-form is not incremental streaming. Decode all context
+        // with a fresh predictor, then retain words by their timestamp midpoint.
+        auto decode_options = options;
+        decode_options.max_tokens = 0;  // Context warm-up must not consume the output budget.
+        decode_options.audio_end_sample = window_end - window_start;
+        decode_options.word_end = ParakeetWordEnd::TokenDuration;
+        const auto decoded = decoder_->decode(encoded, decode_options);
+        size_t word_begin = 0;
+        for (size_t i = 0; i < decoded.word_timestamps.size(); ++i) {
+            const auto & span = decoded.word_timestamps[i].span;
+            const int64_t midpoint2 = 2 * window_start + span.start_sample + span.end_sample;
+            const size_t word_end = decoded.word_token_ends.at(i);
+            if (midpoint2 >= 2 * center_start &&
+                (center_end == total_samples || midpoint2 < 2 * center_end)) {
+                for (size_t token = word_begin; token < word_end; ++token) {
+                    if (options.max_tokens > 0 &&
+                        static_cast<int64_t>(token_ids.size()) >= options.max_tokens) break;
+                    token_ids.push_back(decoded.token_ids[token]);
+                    token_frame_indices.push_back(static_cast<int32_t>(
+                        window_start / samples_per_frame + decoded.token_frame_indices[token]));
+                    token_durations.push_back(decoded.durations[token]);
+                }
+            }
+            word_begin = word_end;
+        }
+        if (options.max_tokens > 0 &&
+            static_cast<int64_t>(token_ids.size()) >= options.max_tokens) break;
+        center_start = center_end;
+    }
+
+    const int64_t audio_end_frame =
+        (total_samples + samples_per_frame - 1) / samples_per_frame;
+    auto output_options = options;
+    output_options.word_end = ParakeetWordEnd::TokenDuration;
+    auto decoded = decoder_->format_tokens(
+        std::move(token_ids),
+        std::move(token_frame_indices),
+        std::move(token_durations),
+        output_options,
+        audio_end_frame);
+    runtime::TaskResult result;
+    result.text_output = runtime::Transcript{decoded.text, ""};
+    result.word_timestamps = std::move(decoded.word_timestamps);
+    return result;
+}
+
 runtime::TaskResult ParakeetTDTOfflineSession::run_vad_chunks(
     const runtime::AudioBuffer& audio,
     const std::unordered_map<std::string, std::string> & request_options,
@@ -629,27 +728,15 @@ runtime::TaskResult ParakeetTDTOfflineSession::run_vad_chunks(
         audio.samples.size() % static_cast<size_t>(audio.channels) != 0) {
         throw std::runtime_error("Parakeet TDT VAD mode received an invalid audio layout");
     }
-    auto chunk_seconds_override =
-        engine::audio::parse_audio_chunk_seconds_override(request_options);
-    if (!chunk_seconds_override.has_value()) {
-        chunk_seconds_override =
-            engine::audio::parse_audio_chunk_seconds_override(this->options().options);
-    }
-    const auto chunk_seconds =
-        chunk_seconds_override.value_or(
-            static_cast<float>(center_samples_) /
-            static_cast<float>(assets_->config.frontend.sample_rate));
-    if (!(chunk_seconds > 0.0F)) {
-        throw std::runtime_error("Parakeet TDT audio_chunk_duration_sec must be positive");
-    }
+    const float chunk_seconds =
+        resolve_vad_chunk_seconds(request_options, this->options().options, audio.sample_rate);
     const auto vad_options = engine::audio::VadAudioChunkOptions{
-        static_cast<int64_t>(
-            std::llround(static_cast<double>(chunk_seconds) * static_cast<double>(audio.sample_rate))),
+        seconds_to_samples(chunk_seconds, audio.sample_rate),
         static_cast<int64_t>(std::llround(0.5 * static_cast<double>(audio.sample_rate))),
         static_cast<int64_t>(std::llround(0.25 * static_cast<double>(audio.sample_rate))),
     };
     if (vad_options.max_chunk_samples <= 0) {
-        throw std::runtime_error("Parakeet TDT audio_chunk_duration_sec produced an empty chunk");
+        throw runtime::InvalidRequestError("Parakeet TDT audio_chunk_duration_sec produced an empty chunk");
     }
     const auto spans = engine::audio::plan_vad_audio_chunks(audio, vad_session(), vad_options);
     if (spans.empty()) {
@@ -664,6 +751,13 @@ runtime::TaskResult ParakeetTDTOfflineSession::run_vad_chunks(
 
     for (const auto& span : spans) {
         auto window = engine::audio::slice_audio_buffer(audio, span);
+        const auto original_window_samples = static_cast<int64_t>(window.samples.size());
+        const auto prefix_samples = assets_->impl->input_prefix_samples;
+        if (prefix_samples > 0) {
+            // Each VAD span is decoded independently. Supply the publisher's
+            // prefix to each span, even when VAD removed the recording prefix.
+            window.samples.insert(window.samples.begin(), prefix_samples, 0.f);
+        }
         const auto features = frontend_.extract(window, true);
         const auto encoded = encoder_->encode(features);
         if (encoded.valid_frames <= 0) {
@@ -682,6 +776,8 @@ runtime::TaskResult ParakeetTDTOfflineSession::run_vad_chunks(
             break;
         }
         auto decoded = decoder_->decode(encoded, item_decode_options);
+        if (assets_->impl->window_timestamps)
+            assets_->impl->window_timestamps(decoded.word_timestamps, original_window_samples);
         token_count += static_cast<int64_t>(decoded.token_ids.size());
         if (!decoded.text.empty()) {
             if (!text.empty()) {
@@ -706,7 +802,7 @@ runtime::IOfflineVoiceTaskSession& ParakeetTDTOfflineSession::vad_session() {
     if (vad_session_ == nullptr) {
         runtime::ModelLoadRequest load_request;
         load_request.model_path = vad_model_path_;
-        vad_model_ = engine::models::silero_vad::load_silero_vad_model(load_request);
+        vad_model_ = runtime::load_vad_model(load_request);
         auto session = vad_model_->create_task_session(
             runtime::TaskSpec{runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline},
             runtime::SessionOptions{options().backend, {}});
@@ -730,29 +826,34 @@ ParakeetTDTStreamingSession::ParakeetTDTStreamingSession(
           std::move(options),
           std::move(assets),
           std::move(contract)) {
+    if (assets_->impl->window_frontend) {
+        window_frontend_ = assets_->impl->window_frontend(assets_);
+    }
     const int sample_rate = assets_->config.frontend.sample_rate;
     center_samples_ = seconds_to_samples(
         duration_option(
             this->options(),
-            "parakeet_tdt.audio_chunk_duration_sec",
+            option_prefix_ + "audio_chunk_duration_sec",
             kDefaultCenterDurationSec,
             kMinimumPositiveDurationSec),
         sample_rate);
     left_context_samples_ = seconds_to_samples(
         duration_option(
             this->options(),
-            "parakeet_tdt.left_context_sec",
+            option_prefix_ + "left_context_sec",
             kDefaultLeftContextSec,
             0.f),
         sample_rate);
     right_context_samples_ = seconds_to_samples(
         duration_option(
             this->options(),
-            "parakeet_tdt.right_context_sec",
+            option_prefix_ + "right_context_sec",
             kDefaultRightContextSec,
             0.f),
         sample_rate);
 }
+
+ParakeetTDTStreamingSession::~ParakeetTDTStreamingSession() = default;
 
 std::string ParakeetTDTStreamingSession::family() const { return family_impl(); }
 runtime::VoiceTaskKind ParakeetTDTStreamingSession::task_kind() const { return task_kind_impl(); }
@@ -781,7 +882,7 @@ void ParakeetTDTStreamingSession::prepare(
     mark_prepared();
     reset();
     debug::timing_log_scalar(
-        "parakeet_tdt.prepare_ms",
+        option_prefix_ + "prepare_ms",
         engine::debug::elapsed_ms(prepare_start, Clock::now()));
 }
 
@@ -814,12 +915,12 @@ void ParakeetTDTStreamingSession::reset_stream_state() {
     };
     streaming_decode_options_ = {};
     next_center_start_sample_ = 0;
-    decoded_frame_offset_ = 0;
     buffer_start_sample_ = 0;
     received_samples_ = 0;
     token_ids_.clear();
     token_frame_indices_.clear();
     token_durations_.clear();
+    if (window_frontend_) window_frontend_->reset();
     decoder_->reset_state();
 }
 
@@ -861,7 +962,7 @@ bool ParakeetTDTStreamingSession::process_center_window(
         streaming_audio_.samples.begin() +
             static_cast<std::ptrdiff_t>(window_end - buffer_start_sample_));
 
-    const auto features = frontend_.extract(window, true);
+    const auto features = window_frontend_ ? window_frontend_->extract(window, window_start) : frontend_.extract(window, true);
     const auto encoded = encoder_->encode(features);
     const int64_t samples_per_frame =
         assets_->config.frontend.hop_length * assets_->config.encoder.subsampling_factor;
@@ -892,7 +993,7 @@ bool ParakeetTDTStreamingSession::process_center_window(
             auto decoded = decoder_->decode_incremental(
                 center_encoded,
                 decode_options,
-                decoded_frame_offset_);
+                window_start / samples_per_frame + local_start_frame);
             token_ids_.insert(
                 token_ids_.end(),
                 decoded.token_ids.begin(),
@@ -906,7 +1007,6 @@ bool ParakeetTDTStreamingSession::process_center_window(
                 decoded.durations.begin(),
                 decoded.durations.end());
         }
-        decoded_frame_offset_ += center_frames;
     }
     next_center_start_sample_ = center_end;
     return true;
@@ -983,35 +1083,5 @@ void ParakeetTDTStreamingSession::complete_stream(runtime::TaskResult & result) 
     result.word_timestamps = std::move(decoded.word_timestamps);
 }
 
-std::shared_ptr<runtime::IVoiceModelLoader> make_parakeet_tdt_loader() {
-    runtime::SpecBackedVoiceModelConfig<ParakeetTDTAssets> config;
-    config.family = kFamily;
-    config.load_assets = load_parakeet_assets;
-    config.create_session = [](
-                                const runtime::TaskSpec & task,
-                                const runtime::SessionOptions & options,
-                                std::shared_ptr<const ParakeetTDTAssets> assets,
-                                std::shared_ptr<const engine::model_spec::ModelContract> contract) {
-        if (task.mode == runtime::RunMode::Streaming) {
-            if (assets->config.variant == "phonon2") {
-                return std::unique_ptr<runtime::IVoiceTaskSession>(std::make_unique<PhononStreamingSession>(
-                    task, options, std::move(assets), std::move(contract)));
-            }
-            return std::unique_ptr<runtime::IVoiceTaskSession>(
-                std::make_unique<ParakeetTDTStreamingSession>(
-                    task,
-                    options,
-                    std::move(assets),
-                    std::move(contract)));
-        }
-        return std::unique_ptr<runtime::IVoiceTaskSession>(
-            std::make_unique<ParakeetTDTOfflineSession>(
-                task,
-                options,
-                std::move(assets),
-                std::move(contract)));
-    };
-    return runtime::make_spec_backed_voice_loader(std::move(config));
-}
 
 }  // namespace engine::community_models::parakeet_tdt

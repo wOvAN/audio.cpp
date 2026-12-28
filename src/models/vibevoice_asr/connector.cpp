@@ -5,7 +5,7 @@
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/modules/norm_modules.h"
 #include "engine/framework/modules/weight_binding.h"
-#include "engine/models/vibevoice_asr/speech_tokenizer.h"
+#include "engine/framework/codecs/vibevoice_codec_runtime.h"
 
 #include "engine/framework/core/constant_tensor_cache.h"
 
@@ -157,7 +157,7 @@ public:
     }
 
     std::vector<VibeVoiceConnectorOutput> run_batch(
-        const std::vector<VibeVoiceTokenizerLatents> & features) {
+        const std::vector<codecs::VibeVoiceTokenizerLatents> & features) {
         if (static_cast<int64_t>(features.size()) != batch_size_) {
             throw std::runtime_error("VibeVoice connector feature batch size mismatch");
         }
@@ -296,9 +296,7 @@ VibeVoiceConnectorWeightsRuntime::~VibeVoiceConnectorWeightsRuntime() {
     semantic_constants_.reset();
     acoustic_constants_.reset();
     weights_.reset();
-    if (backend_ != nullptr) {
-        ggml_backend_free(backend_);
-    }
+    engine::core::free_backend(backend_);
 }
 
 void VibeVoiceConnectorWeightsRuntime::release_cached_graphs() const {
@@ -343,14 +341,14 @@ VibeVoiceConnectorOutput VibeVoiceConnectorWeightsRuntime::project_acoustic(
             "vibevoice.connector.acoustic",
             1,
             frames,
-            64ull * 1024ull * 1024ull);
+            16ull * 1024ull * 1024ull);
     }
     auto out = acoustic_graph_->run(features, input_dim);
     return out;
 }
 
 std::vector<VibeVoiceConnectorOutput> VibeVoiceConnectorWeightsRuntime::project_acoustic_batch(
-    const std::vector<VibeVoiceTokenizerLatents> & features) const {
+    const std::vector<codecs::VibeVoiceTokenizerLatents> & features) const {
     if (features.empty()) {
         throw std::runtime_error("VibeVoice acoustic connector batch requires non-empty features");
     }
@@ -373,7 +371,7 @@ std::vector<VibeVoiceConnectorOutput> VibeVoiceConnectorWeightsRuntime::project_
             "vibevoice.connector.acoustic",
             batch_size,
             frames,
-            64ull * 1024ull * 1024ull);
+            16ull * 1024ull * 1024ull);
     }
     auto out = acoustic_graph_->run_batch(features);
     return out;
@@ -395,14 +393,14 @@ VibeVoiceConnectorOutput VibeVoiceConnectorWeightsRuntime::project_semantic(
             "vibevoice.connector.semantic",
             1,
             frames,
-            64ull * 1024ull * 1024ull);
+            16ull * 1024ull * 1024ull);
     }
     auto out = semantic_graph_->run(features, input_dim);
     return out;
 }
 
 std::vector<VibeVoiceConnectorOutput> VibeVoiceConnectorWeightsRuntime::project_semantic_batch(
-    const std::vector<VibeVoiceTokenizerLatents> & features) const {
+    const std::vector<codecs::VibeVoiceTokenizerLatents> & features) const {
     if (features.empty()) {
         throw std::runtime_error("VibeVoice semantic connector batch requires non-empty features");
     }
@@ -425,7 +423,7 @@ std::vector<VibeVoiceConnectorOutput> VibeVoiceConnectorWeightsRuntime::project_
             "vibevoice.connector.semantic",
             batch_size,
             frames,
-            64ull * 1024ull * 1024ull);
+            16ull * 1024ull * 1024ull);
     }
     auto out = semantic_graph_->run_batch(features);
     return out;

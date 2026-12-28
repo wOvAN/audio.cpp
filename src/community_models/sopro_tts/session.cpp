@@ -262,24 +262,24 @@ SoproRequestOptions SoproTTSSession::parse_options(const runtime::TaskRequest & 
         out.seed = runtime::random_u64_seed();
     }
     if (out.steps < 1) {
-        throw std::runtime_error("Sopro num_inference_steps must be positive");
+        throw runtime::InvalidRequestError("Sopro num_inference_steps must be positive");
     }
     if (out.max_segment_chars < 1) {
-        throw std::runtime_error("Sopro text_chunk_size must be positive");
+        throw runtime::InvalidRequestError("Sopro text_chunk_size must be positive");
     }
     if (out.max_seconds <= 0.0F) {
-        throw std::runtime_error("Sopro max_duration_sec must be positive");
+        throw runtime::InvalidRequestError("Sopro max_duration_sec must be positive");
     }
     if (out.ref_seconds <= 0.0F) {
-        throw std::runtime_error("Sopro reference_duration_sec must be positive");
+        throw runtime::InvalidRequestError("Sopro reference_duration_sec must be positive");
     }
     if (out.min_seconds < 0.0F) {
-        throw std::runtime_error("Sopro min_duration_sec must not be negative");
+        throw runtime::InvalidRequestError("Sopro min_duration_sec must not be negative");
     }
     // A min above max leaves min_steps > max_steps, which never lets the LM
     // emit EOS: every segment would run the full budget and be cut mid-word.
     if (out.min_seconds > out.max_seconds) {
-        throw std::runtime_error("Sopro min_duration_sec must not exceed max_duration_sec");
+        throw runtime::InvalidRequestError("Sopro min_duration_sec must not exceed max_duration_sec");
     }
     // language_tag() rejects anything outside the four supported languages, so
     // fail before any weights are touched.
@@ -474,6 +474,7 @@ std::vector<float> SoproTTSSession::synthesize_segment(SoproSynthesisState & sta
 }
 
 runtime::TaskResult SoproTTSSession::run(const runtime::TaskRequest & request) {
+    const auto wall_start = std::chrono::steady_clock::now();
     require_prepared("Sopro run");
     if (task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("Sopro run requires an offline session");
@@ -497,6 +498,7 @@ runtime::TaskResult SoproTTSSession::run(const runtime::TaskRequest & request) {
         audio.samples.assign(
             static_cast<size_t>(assets_->config.semantic_encoder.token_samples_24k), 0.0F);
         result.audio_output = std::move(audio);
+        engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
         return result;
     }
 
@@ -520,6 +522,7 @@ runtime::TaskResult SoproTTSSession::run(const runtime::TaskRequest & request) {
     audio_ops::fade_edges(out, sample_rate, false, true, audio_ops::kFinalFadeSeconds);
     audio.samples = std::move(out);
     result.audio_output = std::move(audio);
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return result;
 }
 
@@ -536,6 +539,7 @@ runtime::StreamingPolicy SoproTTSSession::streaming_policy() const {
 }
 
 void SoproTTSSession::start_stream(const runtime::TaskRequest & request) {
+    stream_wall_start_ = std::chrono::steady_clock::now();
     require_prepared("Sopro start_stream");
     if (task_.mode != runtime::RunMode::Streaming) {
         throw std::runtime_error("Sopro start_stream requires a streaming session");
@@ -742,6 +746,7 @@ runtime::TaskResult SoproTTSSession::finish_stream() {
     runtime::TaskResult result;
     result.audio_output = std::move(merged);
     reset();
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(stream_wall_start_));
     return result;
 }
 

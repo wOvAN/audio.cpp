@@ -24,8 +24,8 @@ merged before the Kitten integration. Current upstream includes both changes.
 The original Kitten integration also added build registration, documentation
 indexes and the WebUI catalog with its generated bundle. The updated weight
 profiles below update the Kitten implementation, exporter, package metadata, tests,
-documentation and Kitten WebUI entries; shared framework, Chatterbox and ggml code
-are unchanged.
+documentation and Kitten WebUI entries. CPU sessions also reuse exact-shape S3
+encoder graphs; other S3Gen users retain their existing graph-release policy.
 
 ```sh
 cmake -S . -B build-kitten2 -DAUDIOCPP_MODEL_SET=custom \
@@ -67,33 +67,82 @@ speech and 5.9 GiB for cloning. This measurement has not been repeated after
 the cleanup. The estimate includes headroom; it is guidance, not a tested
 minimum for every input or weight type.
 
+## Model
+
+| Field | Value |
+|---|---|
+| Family | `kitten_tts2` |
+| Tasks | `tts`, `clon` |
+| Modes | `offline` |
+| Languages | `en`, `ar`, `zh`, `fr`, `de`, `hi`, `it`, `pt`, `ru`, `es`, `nl`, `id`, `ja`, `ko`, `pl`, `tr` |
+| Default package | `kitten_tts2_20261021_q8_0` |
+| Input | Text; voice conditioning as shown in the examples |
+| Output | Generated speech audio |
+
+“Model/session default” means no explicit override. The runtime uses the
+checkpoint or session setting, or leaves the optional value unset as described.
+
+## Common Options (use directly)
+
+| Option | Meaning |
+|---|---|
+| `--model` | Model file or directory shown in the examples. |
+| `--backend` | Select an available backend supported by this model. |
+| `--threads` | CPU thread count. |
+| `--log` | Enable runtime logging. |
+| `--text` | Input text; see the examples for the expected prompt format. |
+| `--voice-ref` | Reference audio for voice cloning. |
+| `--out` | Output WAV file. |
+
+## Request Options (use with `--request-option`)
+
+| Option | Type / values | Default | Description |
+|---|---|---|---|
+| `voice_id` | `Bella`, `Jasper`, `Luna`, `Bruno`, `Rosie`, `Hugo`, `Kiki`, `Leo`, `Matthew`, `Elliot`, `Willow`, `Dolores`, `Victor`, `Dante`, `Alfred`, `Saoirse`, `Claire`, `Raven`, `Marcus`, `Herbert`, `Diana`, `Laurence`, `Maeve`, `Walter`, `Edith`, `Miles`, `Grace`, `Reginald`, `Iris`, `Frank`, `Serena`, `Julian`, `Eleanor`, `Otis`, `Vincent`, `Martha`, `Sable`, `Victoria`, `PreparedBruno`, `Arabic`, `Chinese`, `French`, `German`, `Hindi`, `Italian`, `Portuguese`, `Russian`, `Spanish`, `AirportAnnouncer`, `ArabicChildSchool`, `ArabicFalconer`, `ArabicMother`, `ArabicNews`, `AudiobookNarratorFemale`, `BoredTeenager`, `CalmHostageNegotiator`, `ChineseKidSpringFestival`, `ChineseLivestreamSeller`, `ChineseNewsCctv`, `ChineseXianxiaMaster`, `DutchBaker`, `DutchGrandpaStory`, `DutchWeatherPresenter`, `FairytaleNarratorWhimsical`, `FrenchDocumentary`, `FrenchGrandmereRecette`, `FrenchTeacher`, `FrenchWaiter`, `GermanKidBirthday`, `GermanKneipe`, `GermanProfessor`, `GermanTrainAnnouncement`, `GrandmaBedtimeStory`, `GriefEulogy`, `HindiBollywoodDrama`, `HindiCollegeFriends`, `HindiDadiKahani`, `HindiYogaTeacher`, `IndonesianNewsAnchor`, `IndonesianTourGuide`, `ItalianChildSchool`, `ItalianFashionDesigner`, `ItalianFootballFan`, `ItalianGondolier`, `ItalianNonnaKitchen`, `ItalianOperaTenor`, `JapaneseAnimeHeroine`, `JapaneseGrandma`, `JapaneseSalarymanApology`, `JapaneseTrainConductor`, `KoreanGrandpaAdvice`, `KoreanKdramaConfession`, `KoreanNewsAnchor`, `LittleGirlExplaining`, `NervousFirstDate`, `NewsAnchorFemale`, `PilotCabinAnnouncement`, `PolishBabciaPierogi`, `PolishMountainGuide`, `PolishNewsAnchor`, `PolishPoetryStudent`, `PortugueseBeach`, `PortugueseBusiness`, `PortugueseFado`, `PortugueseGrandpaFarm`, `PortugueseKidFutebol`, `PortugueseNewsAnchor`, `RussianBabushka`, `RussianFairyTale`, `RussianHockeyCheer`, `RussianLiteratureTeacher`, `RussianSpaceControl`, `RussianTaxiDriver`, `SarcasticCoworker`, `SchoolboyPresentation`, `SpanishAbuela`, `SpanishBreakupSad`, `SpanishChildCuento`, `SpanishNews`, `SpanishTango`, `TurkishFisherman`, `TurkishGrandmaCooking`, `TurkishNewsAnchor`, `WeatherPresenterCheerful` | `Bruno` | Prepared voice name available in the loaded package. A supplied reference clip takes precedence. |
+| `preset` | `stable`, `expressive` | `stable` | Upstream sampling preset. |
+| `temperature` | `float` | Model/session default | Sampling temperature; zero selects greedy decoding. Otherwise defaults to the preset. Declared range: minimum 0. |
+| `top_k` | `int` | Model/session default | Top-k sampling cutoff; defaults to the preset. Declared range: minimum 0. |
+| `top_p` | `float` | Model/session default | Nucleus sampling cutoff; defaults to the preset. Must be in (0, 1]. Declared range: maximum 1. |
+| `min_p` | `float` | Model/session default | Minimum relative probability; defaults to the preset. Declared range: minimum 0, maximum 1. |
+| `repetition_penalty` | `float` | `1.1` | Penalty over the last 50 generated tokens; silence and ending tokens are exempt. Declared range: minimum 1. |
+| `max_tokens` | `int` | Model/session default | Speech-token budget per text chunk. Omitted budgets scale with text length, with a minimum of 200. Declared range: minimum 1, maximum 8192. |
+| `seed` | `int` | Model/session default | Seed for sampling and waveform decoding. Declared range: minimum 0. |
+| `text_chunk_size` | `int` | `380` | Maximum Unicode codepoints per framework text chunk. Declared range: minimum 32, maximum 1000. |
+| `text_chunk_mode` | `default`, `tag_aware`, `japanese`, `endline` | `tag_aware` | Framework long-form text chunking mode. |
+| `reference_text` | `string` | Model/session default | Transcript of the reference audio; required when cloning from a 1–30 second clip. |
+
+## Session Options (use with `--session-option`)
+
+| Option | Type / values | Default | Description |
+|---|---|---|---|
+| `kitten_tts2.exec_plan` | `string` | `{}` | Component execution plan JSON. vocoder accepts impl=ggml (default) or neon with backend=cpu. NEON requires ENGINE_ENABLE_NEON=ON and an AArch64 NEON CPU, and replaces only the HiFT neural convolution stack. |
+| `kitten_tts2.weight_type` | `native`, `f32`, `f16`, `bf16`, `q4_0`, `q8_0` | `native` | Qwen projection storage. native preserves the GGUF's intended tensor types. An explicit override changes projection storage only. |
+
 ## Download and preset speech
 
-The ready-to-run [community packages](https://huggingface.co/dignome/kitten_tts2)
-contain the full native decoder, speaker encoders, and all 48 prepared voice
-entries. **Q8 is the default and recommended package** and the initial WebUI
-choice. BF16 and hybrid Q4 are also available; see
+The refreshed [packages](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/main/KittenTTS2-GGUF)
+contain the full native decoder, speaker encoders, and 124 prepared voice entries.
+The checkpoint date in each filename distinguishes them from the older packages.
+**Q8 is the default and recommended package**; Q4 preserves the BF16 embedding
+and tied output head. Previous BF16 and hybrid Q4 packages remain available; see
 [weight profiles](#updated-weight-profiles).
 
 ```sh
 python tools/model_manager_v2.py install kitten_tts2 --models-root models
 ```
 
-The family ID resolves to `kitten_tts2_q8_v2`, which installs the GGUF and readable
-license/NOTICE files under `models/kitten-tts2-v2/`. No Hugging Face token is
-needed.
+The family ID resolves to `kitten_tts2_20261021_q8_0`, which installs the GGUF
+under `models/KittenTTS2-GGUF/`. No Hugging Face token is needed.
 
 Direct download:
-[kitten-tts2-q8-v2-multilingual.gguf](https://huggingface.co/dignome/kitten_tts2/resolve/main/kitten-tts2-q8-v2-multilingual.gguf)
-(3,282,201,248 bytes, approximately 3.28 GB). Its SHA-256 is
-`a9c14096dc9aac53ac38658ac41d0c296d0b5d24cfc26b1dd5a38e8dba0e2cfe`.
+[kitten-tts2-20261021-q8_0.gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/KittenTTS2-GGUF/kitten-tts2-20261021-q8_0.gguf).
 Separate model components or the original preset recordings are not needed at
 runtime. Custom voice cloning still requires the reference clip and transcript
 you supply.
 
 ```sh
 audiocpp_cli --family kitten_tts2 \
-  --model models/kitten-tts2-v2/kitten-tts2-q8-v2-multilingual.gguf \
+  --model models/KittenTTS2-GGUF/kitten-tts2-20261021-q8_0.gguf \
   --backend cpu --threads 8 --task tts --voice-id Bruno \
   --request-option seed=1234 --text "Hello there. This is native Kitten speech." \
   --out hello.wav
@@ -132,14 +181,19 @@ audiocpp_cli --family kitten_tts2 --model /path/to/kitten-tts-2 \
   --out hello.wav
 ```
 
-The complete native package contains all 47 upstream voices and `PreparedBruno`.
+The published v2 package contains 47 upstream voices and `PreparedBruno`.
+Converting the current upstream checkpoint includes all 123 upstream voices and
+the `PreparedBruno` alias. Select a voice present in the loaded package.
 Output is mono 24 kHz audio, written with audio.cpp's existing WAV support.
 
 ## Languages
 
 Use the language-named preset for Arabic, Chinese, French, German, Hindi,
 Italian, Portuguese, Russian, or Spanish. The 38 named English voices remain
-available. These ten languages are registered in the model spec.
+available in the published v2 package. Current upstream conversions additionally
+include Dutch, Indonesian, Japanese, Korean, Polish, and Turkish presets, such as
+`DutchBaker`, `IndonesianTourGuide`, `JapaneseTrainConductor`, `KoreanNewsAnchor`,
+`PolishNewsAnchor`, and `TurkishNewsAnchor`.
 
 ```sh
 audiocpp_cli --family kitten_tts2 --model models/kitten-tts2-v2/kitten-tts2-q8-v2-multilingual.gguf \
@@ -212,6 +266,59 @@ LM tensors retain their stored types by default. An explicit
 the embedding and tied output head retain their stored type. The decoder and
 reference encoders use F32.
 
+## CPU projection storage
+
+The refreshed `kitten_tts2_20261021_q4_0` package stores Q4 projections directly,
+with the BF16 embedding and output head preserved. Leave `weight_type` at
+`native` to avoid runtime repacking.
+
+For the published Q8-v2 GGUF or a current Q8 conversion, try
+`--session-option kitten_tts2.weight_type=q4_0` on CPU. This packs the ternary
+projection values exactly into Q4 blocks while retaining the stored BF16
+embedding and output head. It is not the hybrid Q4 download, whose embedding is
+also quantized. Repacking happens once when the session loads; it adds startup
+work but reduces the cost of subsequent generation. The default remains
+`native`, and the GGUF file is not modified.
+
+```sh
+audiocpp_cli --family kitten_tts2 \
+  --model models/kitten-tts2-v2/kitten-tts2-q8-v2-multilingual.gguf \
+  --backend cpu --threads 8 --task tts \
+  --session-option kitten_tts2.weight_type=q4_0 \
+  --request-option voice_id=Bruno --request-option seed=42 \
+  --text "Please close the window before you leave. The books beside the desk must stay dry." \
+  --out hello.wav --log
+```
+
+If output is cut short by the automatic token budget, set a larger ceiling,
+for example `--request-option max_tokens=1000`.
+
+## Execution plans
+
+The default GGML path is unchanged. `kitten_tts2.exec_plan` is a session option;
+existing GGUFs also accept it without reconversion. Components and parameters
+omitted from the plan retain their defaults.
+
+### NEON vocoder
+
+Build with `-DENGINE_ENABLE_NEON=ON`, then select the HiFT neural decoder:
+
+```sh
+audiocpp_cli --task tts --family kitten_tts2 --model <model.gguf> \
+  --backend cpu --threads 8 --text "Hello from Kitten TTS 2." \
+  --session-option 'kitten_tts2.exec_plan={"vocoder":{"impl":"neon","backend":"cpu"}}' \
+  --out output.wav --metrics --log
+```
+
+The same plan can be used with `--backend metal`: the rest of the model retains
+Metal execution, while the HiFT convolution stack runs on the NEON CPU library.
+Pitch prediction uses the existing framework API. Kitten keeps excitation
+model-local and uses the existing STFT/ISTFT APIs for spectral processing.
+The NEON library has no GGML dependency. Sampling settings, token budgets,
+inference steps and language-model/flow execution remain unchanged.
+Executor selection and weight adaptation stay in Kitten. The NEON path receives
+plain mel/F0 arrays. The GGML HiFT module is unchanged.
+
 ## Updated weight profiles
 
 Use the `kitten_tts2` model family and leave `kitten_tts2.weight_type` unset
@@ -221,6 +328,8 @@ The WebUI sends no Kitten precision override by default.
 
 | Export `--type` | Download filename | Source LM | Body / tied embedding | Approximate complete size |
 | --- | --- | --- | --- | --- |
+| `q8_0` | [kitten-tts2-20261021-q8_0.gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/KittenTTS2-GGUF/kitten-tts2-20261021-q8_0.gguf) | Refreshed ternary checkpoint | Q8_0 / BF16 | 3.34 GB |
+| `q4_0 --embedding-type orig` | [kitten-tts2-20261021-q4_0.gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/KittenTTS2-GGUF/kitten-tts2-20261021-q4_0.gguf) | Refreshed BF16 checkpoint | Q4_0 / BF16 | 2.64 GB |
 | `bf16` | [kitten-tts2-bf16-multilingual.gguf](https://huggingface.co/dignome/kitten_tts2/resolve/main/kitten-tts2-bf16-multilingual.gguf) | `model.safetensors` | BF16 / BF16 | 4.60 GB |
 | `q8_0` | [kitten-tts2-q8-v2-multilingual.gguf](https://huggingface.co/dignome/kitten_tts2/resolve/main/kitten-tts2-q8-v2-multilingual.gguf) | `model-ternary.safetensors` | Q8_0 / BF16 | 3.28 GB |
 | `q4_0` | [kitten-tts2-q4-multilingual.gguf](https://huggingface.co/dignome/kitten_tts2/resolve/main/kitten-tts2-q4-multilingual.gguf) | `model.safetensors` | Q4_0 / Q8_0 | 2.27 GB |
@@ -229,11 +338,13 @@ The WebUI sends no Kitten precision override by default.
 
 ```sh
 python tools/model_manager_v2.py install kitten_tts2_bf16 --models-root models
+python tools/model_manager_v2.py install kitten_tts2_20261021_q8_0 --models-root models
+python tools/model_manager_v2.py install kitten_tts2_20261021_q4_0 --models-root models
 python tools/model_manager_v2.py install kitten_tts2_q8_v2 --models-root models
 python tools/model_manager_v2.py install kitten_tts2_q4 --models-root models
 ```
 
-All three packages install into `models/kitten-tts2-v2/`, with distinct GGUF
+The three previous-checkpoint packages install into `models/kitten-tts2-v2/`, with distinct GGUF
 filenames. They can coexist and share the license/NOTICE files. Select the
 chosen GGUF path in the CLI/server. Each package also downloads `LICENSE`, `NOTICE`,
 `native/LICENSE`, `speaker/LICENSE`, and `SHA256SUMS` from the same repository.
@@ -253,7 +364,7 @@ Hybrid Q4 remains experimental: local ASR checks found missing words in longer
 CPU samples. See the [validation record](../../tests/kitten_tts2/validation.md)
 for speech-quality checks and limitations.
 
-On CUDA, Q4 feed-forward down projections are loaded as BF16 to avoid
+On CUDA and HIP, Q4_0 feed-forward down projections are loaded as BF16 to avoid
 non-finite results with this model's large activations. Their values stay exact;
 this adds about 483 MiB of resident weights compared with retaining those
 projections as Q4. CPU keeps the Q4 body. File size is not a RAM/VRAM estimate.
@@ -265,15 +376,28 @@ decoder conditioning and `PreparedBruno` alias are retained.
 
 The exporter defaults to `--type q8_0`. Each type selects its source checkpoint
 and tensor storage recipe, including the embedding precision shown above.
+For exact Q4 projections with the original BF16 embedding and tied output head,
+use `--type q4_0 --embedding-type orig`. This package loads directly with the
+default native weight type, without runtime Q4 conversion.
+
+For CPU-only ternary storage, `--type tq2_1` packs the 196 projections into
+2.125 bits per weight, preserving independent scales for each 128-weight group.
+The embedding/head stays BF16 and the codec stays F32. Load with native weight
+storage; no session option is needed. This opt-in format requires an audio.cpp
+binary with TQ2_1 support and is not a CUDA/Vulkan/Metal package. Existing package
+defaults are unchanged. The CPU kernel is adapted from
+[Kitten's C++ implementation](https://github.com/KittenML/kitten-tts-2-cpp).
+audio.cpp uses GGUF type ID 44: the other fork's ID 43 is already used by
+audio.cpp's I2_S format, so its ternary GGUFs are not interchangeable.
 
 ```sh
-python tools/community_models/prepare_kitten_tts2_gguf.py \
+python tools/gguf/kitten_tts2/kitten_tts2_convert.py \
   --model /path/to/updated-kitten-tts-2 --converter build-kitten2/bin/audiocpp_gguf \
   --type bf16 --output kitten-tts2-bf16-multilingual.gguf
-python tools/community_models/prepare_kitten_tts2_gguf.py \
+python tools/gguf/kitten_tts2/kitten_tts2_convert.py \
   --model /path/to/updated-kitten-tts-2 --converter build-kitten2/bin/audiocpp_gguf \
   --type q8_0 --output kitten-tts2-q8-v2-multilingual.gguf
-python tools/community_models/prepare_kitten_tts2_gguf.py \
+python tools/gguf/kitten_tts2/kitten_tts2_convert.py \
   --model /path/to/updated-kitten-tts-2 --converter build-kitten2/bin/audiocpp_gguf \
   --type q4_0 --output kitten-tts2-q4-multilingual.gguf
 ```
@@ -284,7 +408,9 @@ stored separately.
 ## Self-contained GGUF
 
 The conversion commands above produce complete runtime packages. They require
-the native converter and `audiocpp_kitten_tts2_prepare_voices` beside it.
+the native converter and `audiocpp_kitten_tts2_prepare_voices` beside it. Enable
+`ENGINE_BUILD_MODEL_TESTS=ON` and explicitly build the preparation target, as shown
+above; it is excluded from the default build.
 
 The upstream prepared `cpp/default/voices.json` omits the nine language presets;
 the helper fills those from `voices/voices.json`, the NPZ embeddings/tokens, and

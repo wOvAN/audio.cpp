@@ -3,13 +3,18 @@
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/io/binary.h"
 #include "engine/framework/io/safetensors.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
+#include "engine/framework/text/codepoints.h"
+#include "engine/framework/text/preparation.h"
+#include "engine/framework/text/text_normalization.h"
 #include "engine/models/irodori_tts/codec.h"
 #include "engine/models/irodori_tts/schedule.h"
 #include "engine/models/irodori_tts/condition_encoder.h"
 #include "engine/models/irodori_tts/rf_dit.h"
+#include "engine/framework/io/text.h"
 
 #include <ggml.h>
 
@@ -21,6 +26,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -29,10 +35,17 @@
 #include <vector>
 
 namespace engine::models::irodori_tts {
+namespace prep = engine::text::normalization;
 namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr const char *kFamily = "irodori_tts";
+// Each chunk is generated within max_duration_sec (30 s by default), about 160
+// Japanese characters at the model's pace. A chunk of max_text_len (256)
+// characters is squeezed into that and its second half is garbled, so chunk
+// about as finely as the upstream Irodori-TTS-Server, which splits at the first
+// punctuation after 80 characters.
+constexpr int64_t kDefaultTextChunkSize = 100;
 
 enum class IrodoriCodecBackend {
   Same,
@@ -102,6 +115,17 @@ runtime::SessionOptions require_supported_session_options(
   return options;
 }
 
+// Duration options keep double precision, as in the Python runtime.
+std::optional<double> parse_duration_option(
+    const std::unordered_map<std::string, std::string> &options,
+    std::string_view key) {
+  // The shared parser rejects malformed values.
+  if (!runtime::parse_float_option(options, {key})) {
+    return std::nullopt;
+  }
+  return std::stod(*runtime::find_option(options, {key}));
+}
+
 std::unordered_map<std::string, std::string> normalize_request_options(
     std::unordered_map<std::string, std::string> options) {
   return runtime::apply_option_v1_compatibility(
@@ -127,8 +151,10 @@ std::unique_ptr<runtime::IVoiceTaskSession> create_irodori_tts_session(
 }
 
 IrodoriGenerationOptions
-generation_options_from_request(const runtime::TaskRequest &request) {
+generation_options_from_request(const runtime::TaskRequest &request,
+                                const IrodoriModelConfig &config) {
   IrodoriGenerationOptions options;
+  options.num_inference_steps = config.impl->default_inference_steps;
   if (const auto value = runtime::find_option(request.options, {"language"})) {
     if (*value != "ja") {
       throw std::runtime_error("Irodori-TTS language must be ja");
@@ -153,8 +179,10 @@ generation_options_from_request(const runtime::TaskRequest &request) {
     throw runtime::InvalidRequestError(error.what());
   }
   // Validate before expensive conditioning/codec work, including older GGUF contracts.
-  make_irodori_rf_schedule(options.num_inference_steps, options.t_schedule_mode,
-                           options.sway_coeff);
+  if (config.impl->validate_rf_guidance) {
+    make_irodori_rf_schedule(options.num_inference_steps, options.t_schedule_mode,
+                             options.sway_coeff);
+  }
   if (const auto value = runtime::parse_float_option(request.options,
                                                      {"text_guidance_scale"})) {
     options.text_guidance_scale = *value;
@@ -186,22 +214,22 @@ generation_options_from_request(const runtime::TaskRequest &request) {
     options.guidance_max_t = *value;
   }
   if (const auto value =
-          runtime::parse_float_option(request.options, {"duration_scale"})) {
+          parse_duration_option(request.options, "duration_scale")) {
     options.duration_scale = *value;
   }
   if (const auto value =
-          runtime::parse_float_option(request.options, {"duration_sec"})) {
-    if (*value > 0.0F) {
+          parse_duration_option(request.options, "duration_sec")) {
+    if (*value > 0.0) {
       options.duration_seconds = *value;
       options.duration_seconds_specified = true;
     }
   }
   if (const auto value =
-          runtime::parse_float_option(request.options, {"min_duration_sec"})) {
+          parse_duration_option(request.options, "min_duration_sec")) {
     options.min_seconds = *value;
   }
   if (const auto value =
-          runtime::parse_float_option(request.options, {"max_duration_sec"})) {
+          parse_duration_option(request.options, "max_duration_sec")) {
     options.max_seconds = *value;
   }
   if (const auto value = runtime::parse_u32_option(request.options, {"seed"})) {
@@ -216,35 +244,91 @@ generation_options_from_request(const runtime::TaskRequest &request) {
   return options;
 }
 
-std::string normalize_text(std::string text) {
-  auto replace_all = [&](const std::string &from, const std::string &to) {
-    size_t pos = 0;
-    while ((pos = text.find(from, pos)) != std::string::npos) {
-      text.replace(pos, from.size(), to);
-      pos += to.size();
+char32_t closing_bracket(char32_t c) {
+  switch (c) {
+    case U'\u300C': return U'\u300D';  // corner brackets
+    case U'\u300E': return U'\u300F';  // white corner brackets
+    case U'\uFF08': return U'\uFF09';  // full-width parentheses
+    case U'\u3010': return U'\u3011';  // black lenticular brackets
+    case U'(': return U')';
+    default: return 0;
+  }
+}
+
+// Python's strip_outer_brackets: remove brackets that enclose the whole text.
+void strip_outer_brackets(std::u32string &text) {
+  while (text.size() >= 2) {
+    const auto start = text.front();
+    const auto end = text.back();
+    if (closing_bracket(start) != end || end == 0) {
+      break;
     }
+    int64_t depth = 0;
+    bool encloses_all = true;
+    for (size_t i = 0; i < text.size(); ++i) {
+      if (text[i] == start) {
+        ++depth;
+      } else if (text[i] == end) {
+        --depth;
+      }
+      if (depth == 0 && i + 1 < text.size()) {
+        encloses_all = false;
+        break;
+      }
+    }
+    if (!encloses_all || depth != 0) {
+      break;
+    }
+    text = text.substr(1, text.size() - 2);
+  }
+}
+
+// Python Irodori-TTS normalize_text(text).strip(), in the same order: literal
+// replacements, the per-character regex rules, collapsing long ellipsis runs,
+// strip_outer_brackets, NFKC, then "..." and "..".
+std::string normalize_text(std::string text) {
+  static constexpr std::pair<const char *, const char *> substitutions[] = {
+      {"\t", ""},
+      {"[n]", ""},
+      {"\\[n\\]", ""},
   };
-  replace_all("\t", "");
-  replace_all("[n]", "");
-  replace_all("\\[n\\]", "");
-  replace_all("\xE3\x80\x80", "");
-  replace_all("\xEF\xBC\x9F", "?");
-  replace_all("\xEF\xBC\x81", "!");
-  replace_all("\xE2\x99\xA5", "\xE2\x99\xA1");
-  replace_all("\xE2\x97\x8F", "\xE2\x97\x8B");
-  replace_all("\xE2\x97\xAF", "\xE2\x97\x8B");
-  replace_all("\xE3\x80\x87", "\xE2\x97\x8B");
-  replace_all("...", "\xE2\x80\xA6");
-  replace_all("..", "\xE2\x80\xA6");
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\n' ||
-                           text.front() == '\r')) {
-    text.erase(text.begin());
+  for (const auto &[from, to] : substitutions) {
+    text = engine::text::replace_all(std::move(text), from, to);
   }
-  while (!text.empty() &&
-         (text.back() == ' ' || text.back() == '\n' || text.back() == '\r')) {
-    text.pop_back();
+
+  static const std::vector<engine::text::CodepointReplacement> rules{
+      {{0xFF1F, 0xFF1F}, "?"}, {{0xFF01, 0xFF01}, "!"}, {{0x2665, 0x2665}, u8"\u2661"},
+      {{0x25CF, 0x25CF}, u8"\u25CB"}, {{0x25EF, 0x25EF}, u8"\u25CB"}, {{0x3007, 0x3007}, u8"\u25CB"},
+      {{0xFF5E, 0xFF5E}, u8"\u30FC"}, {{0x301C, 0x301C}, u8"\u30FC"},
+      {{0x3000, 0x3000}, ""}, {{';', ';'}, ""}, {{0x25BC, 0x25BC}, ""},
+      {{0x2640, 0x2640}, ""}, {{0x2642, 0x2642}, ""}, {{0x300A, 0x300B}, ""},
+      {{0x226A, 0x226B}, ""}, {{0xE63E, 0xE63E}, ""}, {{0x2460, 0x2465}, ""},
+      {{0x02D7, 0x02D7}, ""}, {{0x2010, 0x2015}, ""}, {{0x2043, 0x2043}, ""},
+      {{0x2212, 0x2212}, ""}, {{0x23AF, 0x23AF}, ""}, {{0x23E4, 0x23E4}, ""},
+      {{0x2500, 0x2501}, ""}, {{0x2E3A, 0x2E3B}, ""},
+  };
+  try {
+    text = engine::text::replace_codepoints(text, rules);
+  } catch (const std::invalid_argument & error) {
+    throw runtime::InvalidRequestError(std::string("Irodori-TTS text is not valid UTF-8: ") + error.what());
   }
-  return text;
+  if (!text.empty() && (closing_bracket(engine::text::first_codepoint(text)) ||
+                        text.find(u8"\u2026\u2026\u2026") != text.npos)) {
+    auto collapsed = engine::text::utf8_to_utf32(text);
+    // Limit ellipsis runs after deletions have joined adjacent marks.
+    size_t written = 0;
+    for (const auto c : collapsed) {
+      if (c == U'\u2026' && written >= 2 && collapsed[written - 1] == c && collapsed[written - 2] == c) continue;
+      collapsed[written++] = c;
+    }
+    collapsed.resize(written);
+    strip_outer_brackets(collapsed);
+    text = engine::text::utf32_to_utf8(collapsed);
+  }
+  // Folding dot runs does not change the whitespace at either edge.
+  text = prep::prepare_text(text, {prep::UnicodeForm::NFKC, prep::Whitespace::Trim});
+  text = engine::text::replace_all(std::move(text), "...", "…");
+  return engine::text::replace_all(std::move(text), "..", "…");
 }
 
 uint64_t mix_reference_audio_key(uint64_t key, uint64_t value) {
@@ -435,26 +519,6 @@ resolve_speaker_embedding_path(const runtime::TaskRequest &request,
     return std::nullopt;
   }
   return path;
-}
-
-std::string trim_ascii(std::string text) {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\n' ||
-                           text.front() == '\r' || text.front() == '\t')) {
-    text.erase(text.begin());
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\n' ||
-                           text.back() == '\r' || text.back() == '\t')) {
-    text.pop_back();
-  }
-  return text;
-}
-
-std::string lower_ascii(std::string text) {
-  std::transform(text.begin(), text.end(), text.begin(),
-                 [](unsigned char ch) {
-                   return static_cast<char>(std::tolower(ch));
-                 });
-  return text;
 }
 
 std::string escape_log_text(std::string_view text) {
@@ -672,7 +736,8 @@ IrodoriTTSSession::synthesize(const runtime::TaskRequest &request, bool streamin
   const auto wall_start = Clock::now();
   const int64_t text_chunk_size =
       engine::text::parse_text_chunk_size_override(normalized_request.options)
-          .value_or(assets_->config.max_text_len);
+          .value_or(std::min<int64_t>(kDefaultTextChunkSize,
+                                      assets_->config.max_text_len));
   const auto text_chunk_mode =
       engine::text::parse_text_chunk_mode_override(normalized_request.options)
           .value_or(engine::text::TextChunkMode::Endline);
@@ -768,13 +833,14 @@ IrodoriTTSSession::synthesize(const runtime::TaskRequest &request, bool streamin
     }
   }
   const auto reference_end = Clock::now();
+  const auto caption_start = Clock::now();
+  const auto caption_text = prep::prepare_text(first_request.caption,
+      {prep::UnicodeForm::Preserve, prep::Whitespace::Trim});
   IrodoriCaptionCondition caption;
   double tokenize_ms = 0.0;
   if (assets_->config.use_caption_condition) {
-    const auto caption_start = Clock::now();
-    const std::string caption_text = trim_ascii(first_request.caption);
     auto tokenized_caption =
-        tokenizer_.encode_padded(caption_text, assets_->config.max_caption_len);
+        tokenizer_.encode_caption_padded(caption_text, assets_->config.max_caption_len);
     caption.token_ids = std::move(tokenized_caption.token_ids);
     caption.mask = std::move(tokenized_caption.mask);
     caption.has_caption = !caption_text.empty();
@@ -782,7 +848,7 @@ IrodoriTTSSession::synthesize(const runtime::TaskRequest &request, bool streamin
       std::fill(caption.mask.begin(), caption.mask.end(), 0);
     }
     tokenize_ms += debug::elapsed_ms(caption_start);
-  } else if (!trim_ascii(first_request.caption).empty()) {
+  } else if (!caption_text.empty()) {
     throw std::runtime_error("Irodori-TTS loaded checkpoint does not include "
                              "caption conditioning weights");
   }
@@ -857,24 +923,25 @@ IrodoriTTSSession::synthesize(const runtime::TaskRequest &request, bool streamin
                           engine::text::text_chunk_mode_name(text_chunk_mode));
   debug::trace_log_scalar("irodori_tts.text_chunk_count",
                           static_cast<int64_t>(chunk_requests.size()));
-  debug::trace_log_scalar("irodori_tts.sample_rf.context_graph_rebuilds",
+  const std::string sample_log = assets_->config.impl->sample_log;
+  debug::trace_log_scalar(sample_log + ".context_graph_rebuilds",
                            rf_sampler_->context_graph_rebuilds() -
                                rf_context_graph_rebuilds_before);
-  debug::trace_log_scalar("irodori_tts.sample_rf.step_graph_rebuilds",
+  debug::trace_log_scalar(sample_log + ".step_graph_rebuilds",
                            rf_sampler_->step_graph_rebuilds() -
                                rf_step_graph_rebuilds_before);
   debug::timing_log_scalar("irodori_tts.prepare_reference_ms",
                            debug::elapsed_ms(reference_start, reference_end));
   debug::timing_log_scalar("irodori_tts.tokenize_ms", tokenize_ms);
   debug::timing_log_scalar("irodori_tts.condition_ms", condition_ms);
-  debug::timing_log_scalar("irodori_tts.sample_rf_ms", sample_rf_ms);
-  debug::timing_log_scalar("irodori_tts.sample_rf.context_cond_ms",
+  debug::timing_log_scalar(sample_log + "_ms", sample_rf_ms);
+  debug::timing_log_scalar(sample_log + ".context_cond_ms",
                            rf_context_cond_ms);
-  debug::timing_log_scalar("irodori_tts.sample_rf.context_cfg_ms",
+  debug::timing_log_scalar(sample_log + ".context_cfg_ms",
                            rf_context_cfg_ms);
-  debug::timing_log_scalar("irodori_tts.sample_rf.steps_cfg_ms",
+  debug::timing_log_scalar(sample_log + ".steps_cfg_ms",
                            rf_step_cfg_ms);
-  debug::timing_log_scalar("irodori_tts.sample_rf.steps_cond_ms",
+  debug::timing_log_scalar(sample_log + ".steps_cond_ms",
                            rf_step_cond_ms);
   debug::timing_log_scalar("irodori_tts.codec_decode_ms", decode_ms);
   debug::timing_log_scalar("session.wall_ms",
@@ -919,7 +986,7 @@ IrodoriTTSSession::make_request(const runtime::TaskRequest &request) const {
     }
     if (runtime::find_option(request.options, {"no_ref"}).has_value() &&
         out.no_ref) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "Irodori-TTS speaker embedding cannot be combined with no_ref=true");
     }
     if (!assets_->config.use_speaker_condition) {
@@ -934,28 +1001,30 @@ IrodoriTTSSession::make_request(const runtime::TaskRequest &request) const {
   if (const auto value = runtime::parse_finite_float_option(
           request.options, {"reference_duration_sec", "max_ref_sec"})) {
     if (*value < 0.0F) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "Irodori-TTS reference_duration_sec must be non-negative");
     }
     out.max_ref_sec = *value;
   }
-  out.generation = generation_options_from_request(request);
+  out.generation = generation_options_from_request(request, assets_->config);
   if (out.generation.duration_scale <= 0.0F) {
-    throw std::runtime_error("Irodori-TTS duration_scale must be positive");
+    throw runtime::InvalidRequestError("Irodori-TTS duration_scale must be positive");
   }
   if (out.generation.min_seconds <= 0.0F ||
       out.generation.max_seconds < out.generation.min_seconds) {
-    throw std::runtime_error("Irodori-TTS invalid duration bounds");
+    throw runtime::InvalidRequestError("Irodori-TTS invalid duration bounds");
   }
   out.generation.guidance_mode =
-      lower_ascii(trim_ascii(out.generation.guidance_mode));
+      engine::io::lowercase_ascii(engine::io::trim_ascii_whitespace(out.generation.guidance_mode));
   const std::string mode = out.generation.guidance_mode;
-  if (mode != "independent" && mode != "joint" && mode != "alternating") {
-    throw std::runtime_error(
+  if (assets_->config.impl->validate_rf_guidance &&
+      mode != "independent" && mode != "joint" && mode != "alternating") {
+    throw runtime::InvalidRequestError(
         "Irodori-TTS guidance_mode must be independent, joint, or alternating");
   }
-  if (out.generation.guidance_min_t > out.generation.guidance_max_t) {
-    throw std::runtime_error(
+  if (assets_->config.impl->validate_rf_guidance &&
+      out.generation.guidance_min_t > out.generation.guidance_max_t) {
+    throw runtime::InvalidRequestError(
         "Irodori-TTS guidance_min_t must be <= guidance_max_t");
   }
   return out;

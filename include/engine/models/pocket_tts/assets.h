@@ -1,7 +1,9 @@
 #pragma once
 
+#include "engine/models/pocket_tts/routing.h"
 #include "engine/framework/assets/resource_bundle.h"
 #include "engine/framework/assets/tensor_source.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/framework/tokenizers/sentencepiece.h"
 
 #include <cstdint>
@@ -9,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace engine::models::pocket_tts {
@@ -21,6 +24,7 @@ struct PocketTTSModelConfig {
     int64_t flow_layers = 6;
     int64_t flow_depth = 6;
     int64_t flow_dim = 1024;
+    int64_t flow_condition_dim = 1024;
     int64_t flow_heads = 16;
     int64_t flow_hidden_size = 512;
     int64_t flow_intermediate_size = 4096;
@@ -37,8 +41,24 @@ struct PocketTTSModelConfig {
     int64_t mimi_encoder_upsample_stride = 16;
     bool pad_with_spaces_for_short_inputs = false;
     bool remove_semicolons = false;
+    // upstream `capitalize_first_letter` (false for models that read IPA or other lowercase input)
+    bool capitalize_first_letter = true;
+    // upstream `append_terminal_punctuation` (false for Greek, where ";" is the question mark and the
+    // reference's terminal punctuation step would turn every final question into a statement)
+    bool append_terminal_punctuation = true;
+    // Gradium Phonon Japanese: the checkpoint reads one character at a time, separated by
+    // spaces, so the prompt is spaced the way Gradium's runtime does it.
+    bool space_characters = false;
+    // upstream `replace_characters`: characters absent from the training data, each mapped to its
+    // replacement (often empty), as UTF-8 strings of one code point.
+    std::vector<text::CodepointReplacement> replace_characters;
     bool insert_bos_before_voice = false;
     std::optional<int> model_recommended_frames_after_eos = std::nullopt;
+    // Added to the word-count guess (3 or 1) for the default frames_after_eos, which counts
+    // the EOS frame itself.
+    int frames_after_eos_offset = 2;
+    float default_eos_threshold = -4.0F;
+    bool time_embedding_plain_rms = false;
 };
 
 struct PocketTTSHostWeights {
@@ -47,6 +67,11 @@ struct PocketTTSHostWeights {
     std::optional<assets::TensorDataF32> bos_before_voice;
     std::vector<float> emb_mean;
     std::vector<float> emb_std;
+    // Constant added to input_linear on every generated frame, for checkpoints whose summed
+    // conditioners are folded at load time.
+    std::optional<std::vector<float>> input_linear_bias;
+    // Projects `speaker_wavs` voice latents [frames, channels] to flow_dim on the host.
+    std::optional<assets::TensorDataF32> speaker_proj;
 };
 
 struct PocketTTSAssets {
@@ -57,10 +82,18 @@ struct PocketTTSAssets {
     PocketTTSModelConfig model_config;
     std::vector<tokenizers::SentencePiecePiece> tokenizer_pieces;
     std::string language;
+    // Selected once by the asset loader; model and sessions reuse this descriptor.
+    const PocketTTSImplementation * impl = nullptr;
+
+    std::string family() const { return std::string(impl->family); }
+    // Voice used when a request selects none.
+    std::optional<std::filesystem::path> default_voice_path;
 };
 
 std::shared_ptr<const PocketTTSAssets> load_pocket_tts_assets(
     const std::filesystem::path & model_path,
     std::string language);
+
+std::shared_ptr<const PocketTTSAssets> load_gradium_phonon_assets(const std::filesystem::path & model_path);
 
 }  // namespace engine::models::pocket_tts

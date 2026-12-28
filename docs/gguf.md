@@ -54,6 +54,23 @@ contracts fail without fallback. `--log` reports the selection as
 `runtime.model.contract_spec @gguf/<family>.json`. To select a local file or
 directory literally named `embedded`, use `./embedded` or its absolute path.
 
+## Weight Mapping
+
+The `gguf_mapping` load option controls how GGUF tensor sources read weights.
+Pass `--load-option gguf_mapping=full` to `audiocpp_cli` or `audiocpp_server`,
+or set `"load_options": { "gguf_mapping": "full" }` in an individual server
+model entry. The setting applies when the registry opens a source and stays
+with that source if its storage is released and reopened.
+
+| Value | Behavior |
+|---|---|
+| `auto` (default) | On Windows, map the requested tensor and release the view after the copy. Fall back to the whole-file reader if the mapping object cannot be created. Other platforms keep the whole-file reader. |
+| `full` | Use the original whole-file reader on every platform. |
+| `tensor` | Require per-tensor mapping on Windows. Other platforms reject this value. |
+
+Short-lived views can reduce the peak Windows working set during model
+loading. Resident weights and inference buffers still need the same memory.
+
 ## Support And Test Status
 
 AuK Base and AuK-Flash use separate GGUFs for the generator, Qwen conditioner,
@@ -92,8 +109,10 @@ Status labels:
 | `firered_vad` | Done | --- | Pass (F32; VAD + Stream-VAD) | --- | --- |
 | `fish_audio` | Done | Pass | --- | Pass | Pass |
 | `fun_asr_nano` | Done | Pass | --- | Pass | Pass |
-| `gigaam_asr` | Done | --- | Pass | Pass | --- |
+| `gigaam_asr` | Done | --- | Pass | Pass | Pass (drift; v4) |
+| `gigaam_vad` | Done | --- | Pass (F32) | --- | --- |
 | `glm_tts` | Done | Pass (TTS + clone) | --- | --- | Pass (ASR match, drift) |
+| `gradium_phonon` | Done | Pass | Pass (BF16 source) | --- | Pass (drift) |
 | `heartmula` | Done | Pass | --- | Pass (drift) | Pass (drift) |
 | `higgs_audio_stt` | Done | Pass | --- | Pass | Pass |
 | `higgs_audio_tts` | Done | Pass | --- | Pass | Pass |
@@ -104,15 +123,19 @@ Status labels:
 | `index_tts2` | Done (v2 + v2.5 variant) | Pass | Pass | Pass (drift) | Pass (ASR match, drift) |
 | `inflect_v2` | Done | Pass | Pass | --- | --- |
 | `irodori_tts` | Done | Pass | --- | Pass | Pass (ASR match, drift) |
+| `irodori_tts_v5` | Done | --- | Pass | --- | Pass (drift) |
 | `kitten_tts` | Done | --- | Pass (drift) | --- | --- |
 | `kroko_asr` | Done | Pass | --- | --- | Pass |
 | `kugelaudio` | Done | --- | --- | Pass (ASR match, drift) | --- |
+| `latentsync` | Done | --- | Pass (short CUDA parity, Vulkan smoke) | Pass (F16; full CUDA video) | Pass (Q8/F16; full CUDA video) |
 | `magpie_tts` | Done | --- | Pass | --- | Pass |
 | `marblenet_vad` | Bundled (tiny model) | Pass | --- | --- | --- |
 | `maya1` | Done | --- | Pass | --- | --- |
 | `meanvc2` | Done | --- | --- | Pass | --- |
 | `mel_band_roformer` | Done | Pass | --- | Pass (drift) | Pass (drift) |
 | `micro_wake_word` | Done | --- | Pass (F32) | --- | --- |
+| `ming3_audio` | Done | --- | Pass (BF16; CUDA ASR, TTS, clone, S2S; Vulkan ASR + TTS + clone; drift) | Pass (BF16) | Pass (expert-only; full CUDA audio understanding, resident + offload; drift) |
+| `ming3_tts` | Done | --- | Pass (BF16; TTS + clone, drift) | Pass (BF16; TTS + clone, drift) | Pass (TTS + clone) |
 | `miocodec` | Done | Pass | Pass | Pass (drift) | Pass (drift) |
 | `miotts` | Done | Pass | Pass | Pass (drift) | Pass (ASR match, drift) |
 | `mms_forced_aligner` | Done | Pass | --- | Pass | Pass (bit-identical) |
@@ -120,7 +143,7 @@ Status labels:
 | `moss_transcribe_diarize` | Done | --- | Pass | --- | Pass |
 | `moss_tts_local` | Done | Pass | --- | Pass | Pass (ASR match, drift) |
 | `moss_tts_nano` | Done | Pass | --- | Pass | Pass (ASR match, drift) |
-| `mossformer2` | Done | --- | Pass (F32) | --- | --- |
+| `mossformer2` | Done | --- | Pass (F32/F16) | --- | --- |
 | `muscriptor` | Done | Pass | Pass | --- | --- |
 | `nemotron_3_diar` | Done | --- | Pass | --- | --- |
 | `nemotron_asr` | Done | Pass | --- | Pass | Pass (minor filler drift) |
@@ -140,6 +163,7 @@ Status labels:
 | `qwen3_tts` base | Done | Pass | Pass | Pass (ASR match, drift) | Pass (ASR match, drift) |
 | `qwen3_tts` custom voice | Done | Pass | --- | Pass (ASR match, drift) | Pass (ASR match, drift) |
 | `qwen3_tts` voice design | Done | Pass | --- | Pass (ASR match, drift) | Pass (ASR match, drift) |
+| `realtime_reuse` | Done | --- | Pass (F32) | --- | --- |
 | `reuse` | Done | --- | Pass (drift) | Pass (drift) | Pass (drift) |
 | `rvc` | Done | --- | --- | Pass | --- |
 | `sam_audio` | Done | --- | Pass | --- | --- |
@@ -154,8 +178,9 @@ Status labels:
 | `sortformer_diar` | Done | Pass | --- | Pass | Pass |
 | `sortformer_diar_v2` | Done | Pass | Pass | Pass (mixed; output-turn criteria) | No (speaker drift) |
 | `stable_audio` | Done | Pass | --- | Pass (drift) | Pass (drift) |
-| `supertonic` | Done | Pass | Pass | Pass | No (Q8 blockers unresolved) |
+| `supertonic` | Done | Pass | Pass | Pass | Pass (pointwise Q8_0; CPU, CUDA, Metal; ASR match, drift) |
 | `tf_gridnet` | Done | --- | Pass (F32) | --- | --- |
+| `tinyasr` | Done | --- | Pass (F32) | Pass (F16) | Pass (drift; from its own converter, which also writes Q4_0: Pass, drift) |
 | `tone_color_vc` | Done | --- | Pass (F32) | Pass (F16, drift) | No (drift) |
 | `universr` | Done | --- | Pass | --- | --- |
 | `vevo2` | Done | Pass | Pass | Pass (drift) | No (mixed route drift; speech ASR match) |
@@ -173,6 +198,7 @@ Additional lower-bit checks:
 |---|---|---|
 | `cohere_asr` | `q4_0` | Pass (drift) |
 | `meanvc2` | `q4_k` | Pass |
+| `ming3_audio` | `q4_k` | Pass (Q4_K experts, Q8_0 text head; CUDA resident + offload, long audio + chunked TTS; Vulkan ASR + TTS + clone) |
 | `moss_transcribe_diarize` | `q4_k` | No (long-audio segmentation/timestamp drift) |
 | `owsm` | `q4_k` | Pass (Small and Medium; transcript and timestamp drift) |
 | `personaplex` | `q4_k` | Pass |
@@ -190,6 +216,9 @@ Q8 packaging notes:
   tensors in Q8 in addition to the default converter selection. `conditioner.embed`,
   `cond_embed`, and Mimi conv tensors are not forced to Q8 because tested outputs
   drifted or the current conv path casts quantized conv weights back to F32.
+- `gradium_phonon` Q8 quantizes only the flow transformer linears. The flow net,
+  conditioner tables and input/EOS projections stay BF16 and Mimi stays F32; see the
+  [Gradium Phonon](models/gradium_phonon.md) conversion commands.
 - `dots_tts` Q8 keeps the vocoder in 16-bit storage and folds vocoder
   weight-norm conv tensors at conversion time. Use
   `--keep-type 'vocoder/*=f16' --fold-weight-norm 'vocoder/*'` for both SOAR
@@ -203,9 +232,14 @@ Q8 packaging notes:
   can produce long-form quality problems such as large silence.
 - `supertonic` F16 is intentionally mixed type. Keep duration predictor,
   vocoder, non-weight tensors, embeddings, codebook tensors, and norm tensors in
-  F32; convert only compatible projection weights to F16. Supertonic Q8 is not
-  currently supported: broader Q8 packages still hit CUDA Q8 copy/layout
-  blockers in text/vector graph paths, so the Q8 blocker is not fully solved.
+  F32; convert only compatible projection weights to F16. The tested Q8_0
+  package is made from the F16 one with `--type orig` and one `--keep-type
+  <name>=q8_0` per ConvNeXt pointwise kernel of the text encoder, the flow and
+  the vocoder (88 tensors, stored as `[out, in]`); everything else keeps its F16
+  package type. It is 193 MB instead of 313 MB and faster on CPU; the recipe
+  and numbers are in [TTS: Supertonic](tts.md#supertonic). Tested on CPU,
+  CUDA and Metal. Broader Q8 packages (more tensor groups quantized) still hit
+  CUDA Q8 copy/layout blockers in text/vector graph paths.
 - `voxtral_realtime` also has a tested `q4_k` package. In a quick CUDA path
   check it was smaller and faster than Q8_0, while transcript output matched
   Q8_0 except for one capitalization-only difference.
@@ -318,7 +352,9 @@ NF4 payload, uses the quant-state shape for GGUF metadata, re-quantizes the deco
 weights to GGML Q8_0, and skips the BNB helper tensors from the output.
 
 `--keep-type` only overrides the GGUF output type for normal tensors. It does not decode
-raw BNB NF4 U8 tensors by itself.
+raw BNB NF4 U8 tensors by itself. A quantized `--keep-type` may also name a pointwise
+conv kernel `[out, in, 1]`: it is stored squeezed as `[out, in]` (Q8_0 rows run along the
+input channels), so the model has to accept the 2-D form as a linear over channels.
 
 Use `--exclude-prefix <logical-prefix>` to omit a tensor subtree that the audio.cpp model
 does not load, for example an unused vision tower in a shared language-model checkpoint.

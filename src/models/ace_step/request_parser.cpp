@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,8 @@
 #include "engine/models/ace_step/task_route.h"
 #include "engine/models/ace_step/prompt_builder.h"
 #include "engine/framework/io/json.h"
+#include "engine/framework/audio/wav_reader.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 
 namespace engine::models::ace_step {
@@ -106,7 +109,7 @@ void apply_repaint_mode_strength(AceStepGenerationOptions & options, const runti
         return;
     }
     if (mode != "balanced") {
-        throw std::runtime_error("ACE-Step repaint_mode must be balanced, conservative, or aggressive");
+        throw runtime::InvalidRequestError("ACE-Step repaint_mode must be balanced, conservative, or aggressive");
     }
     const float inv_strength = 1.0F - strength;
     options.repaint_injection_ratio = inv_strength;
@@ -126,6 +129,14 @@ AceStepRequest ace_step_parse_request(const runtime::TaskRequest &request) {
         out.vocal_language = *language;
     }
     out.source_audio = request.audio_input;
+    if (const auto reference_audio = request.options.find("reference_audio"); reference_audio != request.options.end()) {
+        if (reference_audio->second.empty()) {
+            throw runtime::InvalidRequestError("ACE-Step reference_audio must be a non-empty WAV path");
+        }
+        auto wav = audio::read_wav_f32(std::filesystem::path(reference_audio->second));
+        out.reference = AceStepReferenceCondition{
+            runtime::AudioBuffer{wav.sample_rate, wav.channels, std::move(wav.samples)}, std::nullopt};
+    }
     if (const auto lyrics = runtime::find_option(request.options, {"lyrics"}); lyrics.has_value()) {
         out.lyrics = *lyrics;
     }
@@ -146,7 +157,7 @@ AceStepRequest ace_step_parse_request(const runtime::TaskRequest &request) {
     if (audio_codes_value.has_value() && !audio_codes_value->empty()) {
         AceStepPlan codes_plan = ace_step_parse_lm_output(*audio_codes_value);
         if (codes_plan.audio_code_ids.empty()) {
-            throw std::runtime_error("ACE-Step audio_codes contains no audio code tokens");
+            throw runtime::InvalidRequestError("ACE-Step audio_codes contains no audio code tokens");
         }
         out.audio_codes_text = std::move(codes_plan.audio_codes_text);
         out.audio_code_ids = std::move(codes_plan.audio_code_ids);

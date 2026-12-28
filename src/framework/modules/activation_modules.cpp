@@ -96,6 +96,16 @@ const core::ModuleSchema kSiluSchema = {
     "Applies SiLU activation elementwise.",
 };
 
+const core::ModuleSchema kGegluSchema = {
+    "GEGLU",
+    "nn.activation",
+    kActivationInputs,
+    1,
+    kActivationOutputs,
+    1,
+    "Applies exact-erf GELU to the second half and multiplies by the first half.",
+};
+
 const core::ModuleSchema kSeluSchema = {
     "SELU",
     "nn.activation",
@@ -219,13 +229,16 @@ core::TensorValue build_unary(
     return core::wrap_tensor(fn(ctx.ggml, contiguous.tensor), input.shape, GGML_TYPE_F32);
 }
 
-core::TensorShape make_snake_alpha_shape(const core::TensorShape & input, int64_t hidden_size) {
+core::TensorShape make_snake_alpha_shape(
+    const core::TensorShape & input,
+    int64_t hidden_size,
+    Conv1dLayout layout = Conv1dLayout::ChannelsFirst) {
     core::TensorShape shape = {};
     shape.rank = input.rank;
     for (size_t i = 0; i < shape.rank; ++i) {
         shape.dims[i] = 1;
     }
-    shape.dims[shape.rank - 2] = hidden_size;
+    shape.dims[layout == Conv1dLayout::ChannelsLast ? shape.rank - 1 : shape.rank - 2] = hidden_size;
     return shape;
 }
 
@@ -455,10 +468,15 @@ core::TensorValue GeluModule::build(core::ModuleBuildContext & ctx, const core::
     switch (config_.approximation) {
         case GeluApproximation::ExactErf:
             return build_unary(ctx, input, ggml_gelu_erf);
-        case GeluApproximation::Tanh:
-            return build_unary(ctx, input, ggml_gelu);
+        case GeluApproximation::Tanh: {
+            auto result = build_unary(ctx, input, ggml_gelu);
+            result.type = result.tensor->type;
+            return result;
+        }
         case GeluApproximation::Quick:
             return build_unary(ctx, input, ggml_gelu_quick);
+        case GeluApproximation::ApproxErf:
+            return build_unary(ctx, input, ggml_gelu_erf_approx);
         default:
             throw std::runtime_error("Unsupported GELU approximation mode");
     }
@@ -468,11 +486,39 @@ const core::ModuleSchema & GeluModule::static_schema() noexcept {
     return kGeluSchema;
 }
 
+const core::ModuleSchema & GegluModule::schema() const noexcept {
+    return static_schema();
+}
+
+core::TensorValue GegluModule::build(core::ModuleBuildContext & ctx, const core::TensorValue & input) const {
+    if (ctx.ggml == nullptr) {
+        throw std::runtime_error("ModuleBuildContext.ggml is null");
+    }
+    core::validate_rank_between(input, 1, core::kMaxTensorRank, "input");
+    if (input.shape.last_dim() % 2 != 0 ||
+        (input.type != GGML_TYPE_F16 && input.type != GGML_TYPE_F32)) {
+        throw std::runtime_error("GEGLU requires an even last dimension and F16 or F32 input");
+    }
+    const auto contiguous = core::ensure_backend_addressable_layout(ctx, input);
+    auto output_shape = input.shape;
+    output_shape.dims[output_shape.rank - 1] /= 2;
+    return core::wrap_tensor(ggml_geglu_erf_swapped(ctx.ggml, contiguous.tensor), output_shape, input.type);
+}
+
+const core::ModuleSchema & GegluModule::static_schema() noexcept {
+    return kGegluSchema;
+}
+
 const core::ModuleSchema & SiluModule::schema() const noexcept {
     return static_schema();
 }
 
 core::TensorValue SiluModule::build(core::ModuleBuildContext & ctx, const core::TensorValue & input) const {
+    if (preserve_input_type_) {
+        core::validate_rank_between(input, 1, core::kMaxTensorRank, "input");
+        const auto contiguous = core::ensure_backend_addressable_layout(ctx, input);
+        return core::wrap_tensor(ggml_silu(ctx.ggml, contiguous.tensor), input.shape, input.type);
+    }
     return build_unary(ctx, input, ggml_silu);
 }
 
@@ -494,7 +540,11 @@ core::TensorValue SeluModule::build(core::ModuleBuildContext & ctx, const core::
     const auto contiguous = core::ensure_backend_addressable_layout(ctx, input);
     auto positive = ggml_relu(ctx.ggml, contiguous.tensor);
     auto negative = ggml_scale(ctx.ggml, ggml_relu(ctx.ggml, ggml_scale(ctx.ggml, contiguous.tensor, -1.0F)), -1.0F);
-    negative = ggml_scale(ctx.ggml, ggml_expm1(ctx.ggml, negative), kAlpha);
+    // ELU equals expm1 on this nonpositive branch. Vulkan has ELU but no EXPM1.
+    negative = ctx.backend_type == core::BackendType::Vulkan
+        ? ggml_elu(ctx.ggml, negative)
+        : ggml_expm1(ctx.ggml, negative);
+    negative = ggml_scale(ctx.ggml, negative, kAlpha);
     return core::wrap_tensor(
         ggml_scale(ctx.ggml, ggml_add(ctx.ggml, positive, negative), kScale),
         input.shape,
@@ -615,42 +665,60 @@ core::TensorValue Snake1dModule::build(
     core::ModuleBuildContext & ctx,
     const core::TensorValue & input,
     const Snake1dWeights & weights) const {
-    if (ctx.ggml == nullptr) {
-        throw std::runtime_error("ModuleBuildContext.ggml is null");
+    return build(ctx, input, weights, Conv1dLayout::ChannelsFirst, false);
+}
+
+core::TensorValue Snake1dModule::build(
+    core::ModuleBuildContext & ctx,
+    const core::TensorValue & input,
+    const Snake1dWeights & weights,
+    Conv1dLayout layout,
+    bool allow_fused_metal) const {
+    if (ctx.ggml == nullptr) throw std::runtime_error("ModuleBuildContext.ggml is null");
+    if (layout != Conv1dLayout::ChannelsFirst && layout != Conv1dLayout::ChannelsLast) {
+        throw std::runtime_error("Invalid Snake1d layout");
     }
     core::validate_rank_between(input, 2, core::kMaxTensorRank, "input");
-    if (input.shape.dims[input.shape.rank - 2] != config_.hidden_size) {
+    const size_t channel_axis = layout == Conv1dLayout::ChannelsLast ? input.shape.rank - 1 : input.shape.rank - 2;
+    if (input.shape.dims[channel_axis] != config_.hidden_size) {
         throw std::runtime_error("Snake1d input hidden dimension mismatch");
     }
-
     const auto contiguous = core::ensure_backend_addressable_layout(ctx, input);
     const auto input_f32 = ensure_f32(ctx, contiguous);
-    core::TensorValue alpha_broadcast = {};
-    const auto alpha_shape = make_snake_alpha_shape(input.shape, config_.hidden_size);
-    if (same_shape(weights.alpha.shape, input.shape) || same_shape(weights.alpha.shape, alpha_shape)) {
-        alpha_broadcast = ensure_f32(ctx, weights.alpha);
-    } else {
-        core::validate_shape(weights.alpha, core::TensorShape::from_dims({config_.hidden_size}), "alpha");
-        alpha_broadcast = core::reshape_tensor(ctx, ensure_f32(ctx, weights.alpha), alpha_shape);
+    const auto alpha_shape = make_snake_alpha_shape(input.shape, config_.hidden_size, layout);
+    const auto prepare_alpha = [&](const core::TensorValue & value, const char * name) -> core::TensorValue {
+        if (layout == Conv1dLayout::ChannelsFirst) {
+            if (same_shape(value.shape, input.shape) || same_shape(value.shape, alpha_shape)) return ensure_f32(ctx, value);
+            core::validate_shape(value, core::TensorShape::from_dims({config_.hidden_size}), name);
+            return core::reshape_tensor(ctx, ensure_f32(ctx, value), alpha_shape);
+        }
+        if (value.shape.num_elements() != config_.hidden_size) {
+            throw std::runtime_error(std::string(name) + " must contain one value per channel");
+        }
+        return core::reshape_tensor(
+            ctx, ensure_backend_addressable_layout(ctx, ensure_f32(ctx, value)), alpha_shape);
+    };
+    const auto alpha_broadcast = prepare_alpha(weights.alpha, "alpha");
+    auto * input_tensor = input_f32.tensor;
+    auto * alpha_tensor = alpha_broadcast.tensor;
+    if (allow_fused_metal && ctx.backend_type == core::BackendType::Metal && !weights.inverse_alpha &&
+        input_f32.type == GGML_TYPE_F32 && alpha_broadcast.type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(input_tensor) && ggml_is_contiguous(alpha_tensor) &&
+        alpha_tensor->ne[2] == 1 && alpha_tensor->ne[3] == 1 &&
+        ((alpha_tensor->ne[0] == input_tensor->ne[0] && alpha_tensor->ne[1] == 1) ||
+         (alpha_tensor->ne[0] == 1 && alpha_tensor->ne[1] == input_tensor->ne[1]))) {
+        return core::wrap_tensor(ggml_snake_1d(ctx.ggml, input_tensor, alpha_tensor), input_f32.shape, GGML_TYPE_F32);
     }
-    const auto ax = core::wrap_tensor(ggml_mul(ctx.ggml, input_f32.tensor, alpha_broadcast.tensor), input_f32.shape, GGML_TYPE_F32);
+    const auto ax = core::wrap_tensor(ggml_mul(ctx.ggml, input_tensor, alpha_tensor), input_f32.shape, GGML_TYPE_F32);
     const auto s = core::wrap_tensor(ggml_sin(ctx.ggml, ax.tensor), input_f32.shape, GGML_TYPE_F32);
     if (weights.inverse_alpha) {
-        core::TensorValue inverse;
-        if (same_shape(weights.inverse_alpha->shape, alpha_shape)) {
-            inverse = ensure_f32(ctx, *weights.inverse_alpha);
-        } else {
-            core::validate_shape(*weights.inverse_alpha,
-                core::TensorShape::from_dims({config_.hidden_size}), "inverse_alpha");
-            inverse = core::reshape_tensor(ctx, ensure_f32(ctx, *weights.inverse_alpha), alpha_shape);
-        }
-        const auto squared = ggml_sqr(ctx.ggml, s.tensor);
-        const auto fraction = ggml_mul(ctx.ggml, squared, inverse.tensor);
-        return core::wrap_tensor(ggml_add(ctx.ggml, input_f32.tensor, fraction), input.shape, GGML_TYPE_F32);
+        const auto inverse = prepare_alpha(*weights.inverse_alpha, "inverse_alpha");
+        const auto fraction = ggml_mul(ctx.ggml, ggml_sqr(ctx.ggml, s.tensor), inverse.tensor);
+        return core::wrap_tensor(ggml_add(ctx.ggml, input_tensor, fraction), input_f32.shape, GGML_TYPE_F32);
     }
     const auto s2 = core::wrap_tensor(ggml_mul(ctx.ggml, s.tensor, s.tensor), input_f32.shape, GGML_TYPE_F32);
-    const auto frac = core::wrap_tensor(ggml_div(ctx.ggml, s2.tensor, alpha_broadcast.tensor), input_f32.shape, GGML_TYPE_F32);
-    return core::wrap_tensor(ggml_add(ctx.ggml, input_f32.tensor, frac.tensor), input_f32.shape, GGML_TYPE_F32);
+    const auto frac = core::wrap_tensor(ggml_div(ctx.ggml, s2.tensor, alpha_tensor), input_f32.shape, GGML_TYPE_F32);
+    return core::wrap_tensor(ggml_add(ctx.ggml, input_tensor, frac.tensor), input_f32.shape, GGML_TYPE_F32);
 }
 
 PReluModule::PReluModule(PReluConfig config) : config_(config) {}
@@ -738,6 +806,17 @@ core::TensorValue SnakeBeta1dModule::build(
     if (config_.logscale) {
         alpha = core::wrap_tensor(ggml_exp(ctx.ggml, alpha.tensor), alpha.shape, GGML_TYPE_F32);
         beta = core::wrap_tensor(ggml_exp(ctx.ggml, beta.tensor), beta.shape, GGML_TYPE_F32);
+    }
+    if (ctx.backend_type == core::BackendType::Cuda && input_f32.tensor->ne[2] == 1 && input_f32.tensor->ne[3] == 1) {
+        auto * denom = ggml_scale_bias(ctx.ggml, beta.tensor, 1.0F, 1.0e-9F);
+        auto * inverse_beta = ggml_div(ctx.ggml, ggml_fill(ctx.ggml, denom, 1.0F), denom);
+        // Prepare both channel parameters before the consecutive CUDA-fusible activation chain.
+        auto * parameters = ggml_concat(ctx.ggml, alpha.tensor, inverse_beta, 1);
+        auto * channel_alpha = ggml_view_2d(ctx.ggml, parameters, 1, config_.hidden_size, parameters->nb[1], 0);
+        auto * ax = ggml_mul(ctx.ggml, input_f32.tensor, channel_alpha);
+        auto * squared = ggml_sqr(ctx.ggml, ggml_sin(ctx.ggml, ax));
+        auto * periodic = ggml_mul(ctx.ggml, squared, inverse_beta);
+        return core::wrap_tensor(ggml_add(ctx.ggml, input_f32.tensor, periodic), input_f32.shape, GGML_TYPE_F32);
     }
     const auto ax = core::wrap_tensor(ggml_mul(ctx.ggml, input_f32.tensor, alpha.tensor), input_f32.shape, GGML_TYPE_F32);
     const auto s = core::wrap_tensor(ggml_sin(ctx.ggml, ax.tensor), input_f32.shape, GGML_TYPE_F32);

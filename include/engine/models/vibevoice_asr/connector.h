@@ -24,7 +24,6 @@ class ConstantTensorCache;
 namespace engine::models::vibevoice_asr {
 
 class VibeVoiceConnectorGraph;
-struct VibeVoiceTokenizerLatents;
 
 struct VibeVoiceConnectorOutput {
     std::vector<float> values;
@@ -53,8 +52,8 @@ public:
         core::BackendType backend_type,
         int device,
         int threads,
-        size_t weight_context_bytes = 64ull * 1024ull * 1024ull,
-        size_t constant_context_bytes = 32ull * 1024ull * 1024ull,
+        size_t weight_context_bytes = 8ull * 1024ull * 1024ull,
+        size_t constant_context_bytes = 16ull * 1024ull * 1024ull,
         assets::TensorStorageType weight_storage_type = assets::TensorStorageType::Native);
 
     ~VibeVoiceConnectorWeightsRuntime();
@@ -73,13 +72,13 @@ public:
         int64_t frames,
         int64_t input_dim) const;
     std::vector<VibeVoiceConnectorOutput> project_acoustic_batch(
-        const std::vector<VibeVoiceTokenizerLatents> & features) const;
+        const std::vector<codecs::VibeVoiceTokenizerLatents> & features) const;
     VibeVoiceConnectorOutput project_semantic(
         const std::vector<float> & features,
         int64_t frames,
         int64_t input_dim) const;
     std::vector<VibeVoiceConnectorOutput> project_semantic_batch(
-        const std::vector<VibeVoiceTokenizerLatents> & features) const;
+        const std::vector<codecs::VibeVoiceTokenizerLatents> & features) const;
     void release_cached_graphs() const;
 
 private:

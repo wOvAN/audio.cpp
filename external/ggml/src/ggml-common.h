@@ -238,6 +238,13 @@ typedef struct {
 } block_q5_1;
 static_assert(sizeof(block_q5_1) == 2 * sizeof(ggml_half) + sizeof(uint32_t) + QK5_1 / 2, "wrong q5_1 block size/padding");
 
+#define QK_FP8 128
+typedef struct {
+    uint8_t qs[QK_FP8]; // E4M3 bytes
+    float   d;          // F32 scale
+} block_fp8;
+static_assert(sizeof(block_fp8) == QK_FP8 + sizeof(float), "wrong fp8 block size/padding");
+
 #define QK8_0 32
 typedef struct {
     ggml_half d;       // delta
@@ -276,6 +283,13 @@ typedef struct {
     ggml_half d;
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
+
+// 2.125 bits per weight, with an independent scale for each 128-weight group.
+typedef struct {
+    uint8_t qs[QK_K/4];
+    ggml_half d[2];
+} block_tq2_1;
+static_assert(sizeof(block_tq2_1) == 2*sizeof(ggml_half) + QK_K/4, "wrong tq2_1 block size/padding");
 
 //
 // Super-block quantization structures

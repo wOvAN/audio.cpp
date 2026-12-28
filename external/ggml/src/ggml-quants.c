@@ -504,6 +504,83 @@ void dequantize_row_q8_0(const block_q8_0 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+// Branch-free so that dequantize_row_fp8_e4m3 vectorizes.
+static inline float ggml_fp8_e4m3_to_f32(uint8_t x) {
+    const uint32_t sign = (uint32_t)(x & 0x80u) << 24;
+    const uint32_t mag  = (uint32_t)(x & 0x7fu);
+    const float    sub  = (float)(int32_t) mag * (1.0f/512.0f); // exponent 0
+    uint32_t sub_bits;
+    memcpy(&sub_bits, &sub, sizeof(sub_bits));
+    uint32_t bits = mag < 8 ? sub_bits : (mag << 20) + (120u << 23);
+    bits = mag == 0x7fu ? 0x7fc00000u : bits;
+    bits |= sign;
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static inline uint8_t ggml_fp8_e4m3_from_f32(float v) {
+    uint32_t f;
+    memcpy(&f, &v, sizeof(f));
+    const uint8_t sign = (uint8_t)((f >> 24) & 0x80u);
+    if ((f & 0x7fffffffu) > 0x7f800000u) {
+        return sign | 0x7fu;
+    }
+    const float a = fabsf(v);
+    if (a > 448.0f) {
+        return sign | 0x7eu;
+    }
+    if (a < 0.015625f) {
+        const int q = (int) lrintf(a * 512.0f);
+        return sign | (uint8_t)(q > 8 ? 8 : q);
+    }
+    uint32_t af;
+    memcpy(&af, &a, sizeof(af));
+    int exp = (int)((af >> 23) & 0xffu) - 127 + 7;
+    uint32_t man = (af >> 20) & 0x07u;
+    const uint32_t rem = af & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (man & 1u))) {
+        man++;
+        if (man == 8) {
+            man = 0;
+            exp++;
+        }
+    }
+    if (exp > 15 || (exp == 15 && man > 6)) {
+        exp = 15;
+        man = 6;
+    }
+    return sign | (uint8_t)((exp << 3) | man);
+}
+
+void dequantize_row_fp8_e4m3(const block_fp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_FP8 == 0);
+    const int nb = k / QK_FP8;
+    for (int i = 0; i < nb; i++) {
+        const float d = x[i].d;
+        for (int j = 0; j < QK_FP8; j++) {
+            y[i*QK_FP8 + j] = ggml_fp8_e4m3_to_f32(x[i].qs[j]) * d;
+        }
+    }
+}
+
+void quantize_row_fp8_e4m3_ref(const float * GGML_RESTRICT x, block_fp8 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_FP8 == 0);
+    const int nb = k / QK_FP8;
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_FP8; j++) {
+            amax = MAX(amax, fabsf(x[i*QK_FP8 + j]));
+        }
+        const float d = amax / 448.0f;
+        y[i].d = d;
+        for (int j = 0; j < QK_FP8; j++) {
+            // divide directly: 1/d overflows when d is subnormal
+            y[i].qs[j] = d > 0.0f ? ggml_fp8_e4m3_from_f32(x[i*QK_FP8 + j]/d) : 0;
+        }
+    }
+}
+
 void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MXFP4;
 
@@ -2229,6 +2306,12 @@ size_t quantize_mxfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     return nrow * ggml_row_size(GGML_TYPE_MXFP4, n_per_row);
 }
 
+size_t quantize_fp8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_fp8_e4m3_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_FP8_E4M3, n_per_row);
+}
+
 size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     GGML_UNUSED(quant_weights);
     quantize_row_nvfp4_ref(src, dst, (int64_t)nrow*n_per_row);
@@ -2301,6 +2384,48 @@ void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RE
         }
         x += 4*sizeof(y->qh);
     }
+}
+
+void quantize_row_tq2_1_ref(const float * GGML_RESTRICT x, block_tq2_1 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    for (int64_t i = 0; i < k/QK_K; ++i) {
+        for (int g = 0; g < 2; ++g) {
+            const float * v = x + i*QK_K + g*128;
+            float amax = 0.0f;
+            for (int j = 0; j < 128; ++j) {
+                amax = MAX(amax, fabsf(v[j]));
+            }
+            y[i].d[g] = GGML_FP32_TO_FP16(amax);
+            const float id = amax ? 1.0f/amax : 0.0f;
+            for (int m = 0; m < 32; ++m) {
+                uint8_t q = 0;
+                for (int l = 0; l < 4; ++l) {
+                    q |= (uint8_t) (lroundf(v[l*32 + m]*id) + 1) << (2*l);
+                }
+                y[i].qs[g*32 + m] = q;
+            }
+        }
+    }
+}
+
+void dequantize_row_tq2_1(const block_tq2_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    for (int64_t i = 0; i < k/QK_K; ++i) {
+        for (int g = 0; g < 2; ++g) {
+            const float d = GGML_FP16_TO_FP32(x[i].d[g]);
+            for (int l = 0; l < 4; ++l) {
+                for (int m = 0; m < 32; ++m) {
+                    *y++ = d * (((x[i].qs[g*32 + m] >> (2*l)) & 3) - 1);
+                }
+            }
+        }
+    }
+}
+
+size_t quantize_tq2_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_tq2_1_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_TQ2_1, n_per_row);
 }
 
 void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RESTRICT y, int64_t k) {
@@ -5584,6 +5709,37 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQ2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_0, data, nb);
+            } break;
+        case GGML_TYPE_TQ2_1:
+            {
+                const block_tq2_1 * q = (const block_tq2_1 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].d[0], i) || !validate_fp16(q[i].d[1], i)) {
+                        return false;
+                    }
+                    for (size_t j = 0; j < sizeof(q[i].qs); ++j) {
+                        for (int shift = 0; shift < 8; shift += 2) {
+                            if (((q[i].qs[j] >> shift) & 3) == 3) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            } break;
+        case GGML_TYPE_FP8_E4M3:
+            {
+                const block_fp8 * q = (const block_fp8 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_float(q[i].d, i)) {
+                        return false;
+                    }
+                    for (size_t j = 0; j < QK_FP8; ++j) {
+                        if ((q[i].qs[j] & 0x7f) == 0x7f) {
+                            fprintf(stderr, "ggml_validate_row_data: found nan code at block %zu\n", i);
+                            return false;
+                        }
+                    }
+                }
             } break;
         case GGML_TYPE_IQ1_S:
             {

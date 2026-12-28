@@ -1,6 +1,31 @@
 import rawCatalog from '../../../configs/models_catalog.json';
 import rawParams from '../../../configs/model_params.json';
+import { modelHistory } from 'virtual:model-history';
 import type { CatalogEntry, InstallPackageChoice, ParamSpec } from './types';
+import type { ModelPackageSize } from './api';
+
+// First matching rule selects the catalog variants for configured paths.
+// Put path-specific variants before a family's default entry list.
+export const configuredModelVariants: Array<{ family: string; path?: RegExp; entryIds: string[] }> = [
+  { family: 'yue2', path: /yue2-rs-ftw-4\.6b-/i, entryIds: ['yue2-rs-ftw'] },
+  { family: 'yue2', entryIds: ['yue2'] }
+];
+
+// Static paths are display/install placeholders. Managed loads use the server's
+// model-local resolution, including both option scopes.
+export function withPackageLoadTarget(choice: InstallPackageChoice, row?: ModelPackageSize): InstallPackageChoice {
+  const target = row?.load_target ?? undefined;
+  return { ...choice, path: target?.model_path ?? choice.path,
+    load_target: target, load_target_error: row?.load_target_error ?? undefined,
+    load_options: target?.load_options, session_options: target?.session_options };
+}
+
+export function requirePackageLoadTarget(choice: InstallPackageChoice) {
+  if (!choice.load_target) {
+    throw new Error(choice.load_target_error || `Package load target is not ready: ${choice.label}`);
+  }
+  return choice.load_target;
+}
 
 interface PackageEntry {
   family: string;
@@ -16,9 +41,12 @@ interface PackageEntry {
 
 interface PackageSpec {
   family: string;
+  capabilities?: Record<string, string[]>;
+  modes?: string[];
   packages?: Array<Omit<PackageEntry, 'family'>>;
   options?: {
     request?: Array<{ name: string; required?: boolean }>;
+    session?: Array<{ name: string; description?: string; default?: unknown; min?: number; max?: number }>;
   };
   ui?: {
     builtin_voices?: string[];
@@ -38,12 +66,35 @@ const packages: PackageEntry[] = Object.values(specModules).flatMap((spec) =>
   (spec.packages || []).map((entry) => ({ ...entry, family: spec.family }))
 );
 
+export const streamingFamilies = new Set(Object.values(specModules)
+  .filter(spec => spec.modes?.includes("streaming")).map(spec => spec.family));
+
 const specsByFamily = new Map(Object.values(specModules).map((spec) => [spec.family, spec]));
+const historyByFamily = new Map(
+  Object.entries(specModules).flatMap(([filePath, spec]) => {
+    const fileName = filePath.split('/').pop() || '';
+    const stem = fileName.endsWith('.json') ? fileName.slice(0, -'.json'.length) : fileName;
+    const history = modelHistory[stem] || modelHistory[spec.family];
+    return history ? [[spec.family, history] as const] : [];
+  })
+);
+export const modelCapabilities = Object.fromEntries(Object.values(specModules).map(spec =>
+  [spec.family, [...new Set(Object.values(spec.capabilities || {}).flat())]])) as Record<string, string[]>;
 const exposeAllGgufPackageFamilies = new Set([
+  'longcat_audiodit2', 'magenta_realtime_3',
+  'ace_music', 'gigaedge_tts', 'bs_roformer', 'qwen_audio_jev',
+  'zonos2', 'zonos3', 'zonos3_small',
+  'fluid_speech', 'haas_asr', 'lfm_d1_omni', 'nemotron_transcribe', 'phonon2_asr',
+  'pocket_tts_small', 'realtime_reuse', 'underdog_bark3', 'lfm3_audio',
+  'ming3_tts',
+  'ming3_audio',
+  'latentsync',
+  'xtts_v2',
   'canary_asr',
-  'cohere_asr',
+  'cohere_asr', 'cohere_asr2',
   'moss_transcribe_diarize',
   'confucius4_r2t2',
+  'fish_realtime',
   'audiosr',
   'controlfoley',
   'breeze_tts',
@@ -51,12 +102,13 @@ const exposeAllGgufPackageFamilies = new Set([
   'firered_audio',
   'fireredtts3',
   'irodori_tts',
+  'irodori_tts_v5', 'overtone', 'deformer',
   'kitten_tts2',
   'kokoro_tts',
+  'libra_tts',
   'meanvc2',
   'midashenglm_gen',
   'sanotts',
-  'mossformer2',
   'plapre',
   'voxtral_tts'
 ]);
@@ -129,7 +181,7 @@ function relatedExposeAllGgufPackages(entry: CatalogEntry): PackageEntry[] {
   const family = packages.filter((candidate) =>
     candidate.family === entry.family && candidate.format === 'gguf');
   if (!family.length) return [];
-  if (entry.family === 'sanotts') return family;
+  if (entry.family === 'sanotts' || entry.family === 'xtts_v2' || entry.family === 'pocket_tts_small') return family;
   if (!entry.download_id) return family;
   const exact = family.find((candidate) => candidate.id === entry.download_id);
   if (!exact) return relatedPackages(entry);
@@ -148,6 +200,11 @@ function exposedPackageRank(entry: PackageEntry, selectedId?: string): number {
 }
 
 function packageLabel(entry: PackageEntry): string {
+  if (['fish_realtime', 'irodori_tts_v5', 'overtone', 'deformer'].includes(entry.family)) return entry.display_name || entry.id;
+  if (entry.family === 'zonos3' || entry.family === 'zonos3_small' || entry.family === 'cohere_asr2') return entry.display_name || entry.id;
+  if (entry.family === 'pocket_tts_small') {
+    return (entry.display_name || entry.id).replace('PocketTTS Small English ', '').replace(' GGUF', '');
+  }
   if (entry.family === 'sanotts') {
     if (entry.id.includes('_heart_nano_')) return 'Heart Nano';
     if (entry.id.includes('_heart_')) return 'Heart';
@@ -210,16 +267,8 @@ function packageLabel(entry: PackageEntry): string {
 }
 
 function packageModelPath(entry: PackageEntry): string {
-  let modelFile: string | undefined;
-  if (entry.format === 'gguf' && entry.family === 'minimax_h3') {
-    const entryName = entry.id.includes('int8_dit') ? 'dit_int8.gguf' : 'dit.gguf';
-    modelFile = entry.files?.find((file) => file.toLowerCase().endsWith(`/${entryName}`));
-  } else if (entry.format === 'gguf' &&
-      ['auk', 'lfm2_audio', 'liveavatar', 'minimax_music3', 'yue2'].includes(entry.family)) {
-    return `models/${entry.target_directory}`;
-  } else if (entry.format === 'gguf') {
-    modelFile = entry.files?.find((file) => file.toLowerCase().endsWith('.gguf'));
-  }
+  const modelFile = entry.format === 'gguf'
+    ? entry.files?.find((file) => file.toLowerCase().endsWith('.gguf')) : undefined;
   if (!modelFile) {
     return `models/${entry.target_directory}`;
   }
@@ -229,42 +278,11 @@ function packageModelPath(entry: PackageEntry): string {
   return `models/${entry.target_directory}/${relative}`.replace(/\/+/g, '/');
 }
 
-function packageSessionOptions(entry: PackageEntry): Record<string, string> | undefined {
-  if (entry.family === 'lfm2_audio') {
-    // Every quantization installs into the same directory as Liquid's GGUF
-    // repo, so name this package's backbone; the loader pairs its mmproj.
-    const backbone = entry.files?.find((file) => !file.startsWith('mmproj-'));
-    return backbone ? { 'lfm2_audio.model_gguf': backbone } : undefined;
-  }
-  if (entry.family === 'minimax_music3') {
-    if (entry.id === 'minimax_music3_q8_0') {
-      return {
-        'minimax_music3.language_model_gguf': 'language_model_q8_0.gguf',
-        'minimax_music3.rvq_depth_decoder_gguf': 'rvq_depth_decoder_q8_0.gguf',
-        'minimax_music3.flow_transformer_gguf': 'transformer_q8_0.gguf'
-      };
-    }
-    if (entry.id === 'minimax_music3_bf16') {
-      return {
-        'minimax_music3.language_model_gguf': 'language_model_bf16.gguf',
-        'minimax_music3.rvq_depth_decoder_gguf': 'rvq_depth_decoder_bf16.gguf',
-        'minimax_music3.flow_transformer_gguf': 'transformer_bf16.gguf'
-      };
-    }
-    if (entry.id === 'minimax_music3_q4_0') {
-      return {
-        'minimax_music3.language_model_gguf': 'language_model_q4_0.gguf',
-        'minimax_music3.rvq_depth_decoder_gguf': 'rvq_depth_decoder_q8_0.gguf',
-        'minimax_music3.flow_transformer_gguf': 'transformer_q4_0.gguf'
-      };
-    }
-  }
-  return undefined;
-}
-
 function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
   if (['maya1', 'gigaam_asr', 'samsone', 'sam_audio', 'tone_color_vc', 'moss_ttsd', 'moss_voicegen',
-    'kugelaudio', 'crisperwhisper', 'index_echo', 'audio_flamingo', 'owsm', 'owsm_ctc', 'reuse', 'sidon', 'smart_turn'].includes(entry.family)) {
+    'mossformer2', 'mulacover', 'moss_soundeffect', 'm5_tts',
+    'ditto', 'talkinghead', 'kale_tts',
+    'kugelaudio', 'crisperwhisper', 'index_echo', 'audio_flamingo', 'owsm', 'owsm_ctc', 'reuse', 'sidon', 'dialogue_sidon2', 'smart_turn'].includes(entry.family)) {
     const stem = (entry.download_id || '').replace(/_(?:q8_0|q4_k|bf16|f16|f32|orig)(?:_codec_f16(?:_decode)?)?$/, '');
     return packages.filter((candidate) => candidate.family === entry.family && candidate.format === 'gguf' &&
       candidate.id.replace(/_(?:q8_0|q4_k|bf16|f16|f32|orig)(?:_codec_f16(?:_decode)?)?$/, '') === stem)
@@ -294,13 +312,14 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
         label: packageLabel(candidate),
         path: packageModelPath(candidate),
         format: candidate.format,
-        precision: candidate.precision,
-        session_options: packageSessionOptions(candidate)
+        precision: candidate.precision
       }));
   }
   if (entry.family === 'yue2') {
+    const standalone = entry.download_id?.startsWith('yue2_rs_ftw_') === true;
     const related = packages.filter((candidate) =>
-      candidate.family === entry.family && candidate.format === 'gguf');
+      candidate.family === entry.family && candidate.format === 'gguf' &&
+      candidate.id.startsWith('yue2_rs_ftw_') === standalone);
     const order = new Map([
       ['yue2_main_q8_0', 0],
       ['yue2_main_q4_0', 1],
@@ -316,8 +335,7 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
         label: packageLabel(candidate),
         path: packageModelPath(candidate),
         format: candidate.format,
-        precision: candidate.precision,
-        session_options: packageSessionOptions(candidate)
+        precision: candidate.precision
       }));
   }
   const related = exposesAllGguf ? relatedExposeAllGgufPackages(entry) : relatedPackages(entry);
@@ -333,8 +351,7 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
         label: packageLabel(candidate),
         path: packageModelPath(candidate),
         format: candidate.format,
-        precision: candidate.precision,
-        session_options: packageSessionOptions(candidate)
+        precision: candidate.precision
       }));
   }
   const q8 = preferredPackage(related.filter((candidate) =>
@@ -356,8 +373,7 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
       label: packageLabel(candidate),
       path: packageModelPath(candidate),
       format: candidate.format,
-      precision: candidate.precision,
-      session_options: packageSessionOptions(candidate)
+      precision: candidate.precision
     }));
 }
 
@@ -371,6 +387,7 @@ export const catalog = (rawCatalog.models as CatalogEntry[]).flatMap((entry) => 
   if (entry.download_id && choices.length === 0) return [];
   const installPackage = choices[0];
   const spec = specsByFamily.get(entry.family);
+  const history = historyByFamily.get(entry.family) || modelHistory[entry.family];
   return [{
     ...entry,
     display_name: englishUiText(entry.display_name_en, entry.display_name) || entry.id,
@@ -385,7 +402,11 @@ export const catalog = (rawCatalog.models as CatalogEntry[]).flatMap((entry) => 
     // A catalog entry may narrow the family's voices, e.g. one checkpoint of
     // a family that speaks with a single voice.
     builtin_voices: entry.builtin_voices ?? spec?.ui?.builtin_voices,
-    default_voice: entry.default_voice ?? spec?.ui?.default_voice
+    default_voice: entry.default_voice ?? spec?.ui?.default_voice,
+    added_timestamp: history?.added_timestamp,
+    added_date: history?.added_date,
+    first_tag: history?.first_tag,
+    tag_order: history?.tag_order
   }];
 });
 
@@ -402,6 +423,20 @@ export const parameterCatalog = Object.fromEntries(
       }))
     ])
 ) as Record<string, ParamSpec[]>;
+
+for (const [family, spec] of specsByFamily) {
+  const adapter = spec.options?.session?.find((option) => option.name === 'lora');
+  const strength = spec.options?.session?.find((option) => option.name === 'lora_scale');
+  const controls = parameterCatalog[family] || [];
+  if (!adapter || !strength || controls.some((control) => control.session_option === `${family}.lora`)) continue;
+  parameterCatalog[family] = [...controls,
+    { name: 'lora', group: 'lora', scope: 'session', session_option: `${family}.lora`,
+      type: 'text', label: 'Adapter path', default: '', info: adapter.description },
+    { name: 'lora_scale', group: 'lora', scope: 'session', session_option: `${family}.lora_scale`,
+      type: 'number', label: 'Strength', default: strength.default ?? '',
+      minimum: strength.min, maximum: strength.max, step: 0.1, info: strength.description }
+  ];
+}
 
 export const taskLabels: Record<string, string> = {
   tts: 'Text to speech',

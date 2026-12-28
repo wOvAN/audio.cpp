@@ -16,11 +16,14 @@ namespace engine::models::higgs_audio_tts {
 
 struct HiggsGenerationOptions {
     int64_t max_tokens = 2048;
+    bool allow_incomplete_generation = false;
     float temperature = 1.0F;
     std::optional<float> top_p;
     std::optional<int64_t> top_k;
+    bool filter_nan_logits = false;
     float repetition_penalty = 1.0F;
     std::optional<uint64_t> seed;
+    bool retry_on_token_limit = false;
 };
 
 struct HiggsGenerationRequest {
@@ -45,7 +48,8 @@ public:
     HiggsGenerator(std::shared_ptr<const HiggsAssets> assets,
                    std::shared_ptr<HiggsQwen3ARRuntime> ar,
                    std::shared_ptr<HiggsCodecRuntime> codec,
-                   size_t ar_decode_graph_arena_bytes);
+                   size_t ar_decode_graph_arena_bytes,
+                   bool reuse_reference_kv = true);
 
     void prepare(const HiggsGenerationRequest & request);
     HiggsGenerationResult generate(
@@ -53,6 +57,9 @@ public:
         runtime::StreamingAudioController<int32_t> * stream = nullptr);
 
 private:
+    HiggsGenerationResult generate_once(
+        const HiggsGenerationRequest & request,
+        runtime::StreamingAudioController<int32_t> * stream);
     void replace_kv_cache(int64_t steps, bool preserve_state);
 
     struct ReferencePrefixCache {
@@ -71,6 +78,7 @@ private:
     std::shared_ptr<HiggsCodecRuntime> codec_;
     HiggsTextTokenizer tokenizer_;
     size_t ar_decode_graph_arena_bytes_ = 0;
+    const bool reuse_reference_kv_;
     std::optional<ReferencePrefixCache> reference_prefix_cache_;
     bool reference_kv_ready_ = false;
     std::optional<HiggsCudaSamplingPolicy> cuda_sampling_policy_;

@@ -5,6 +5,7 @@
 #include "simd-mappings.h"
 #include "ggml-quants.h"
 #include "quants.h"
+#include "vec.h"
 
 #include "arch-fallback.h"
 
@@ -104,6 +105,14 @@ void quantize_row_tq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, 
     assert(k % QK_K == 0);
     block_tq1_0 * GGML_RESTRICT y = vy;
     quantize_row_tq1_0_ref(x, y, k);
+}
+
+void quantize_row_tq2_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq2_1_ref(x, y, k);
+}
+
+void quantize_row_fp8_e4m3(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_fp8_e4m3_ref(x, y, k);
 }
 
 void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
@@ -477,6 +486,45 @@ void ggml_vec_dot_tq1_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     }
 
     *s = sumf;
+}
+
+void ggml_vec_dot_tq2_1_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_K == 0);
+    UNUSED(nrc); UNUSED(bs); UNUSED(bx); UNUSED(by);
+    const block_tq2_1 * GGML_RESTRICT x = vx;
+    const block_q8_K * GGML_RESTRICT y = vy;
+    float sum = 0.0f;
+    for (int i = 0; i < n/QK_K; ++i) {
+        for (int g = 0; g < 2; ++g) {
+            int32_t dot = 0;
+            for (int l = 0; l < 4; ++l) {
+                for (int m = 0; m < 32; ++m) {
+                    dot += y[i].qs[g*128 + l*32 + m] * (((x[i].qs[g*32 + m] >> (2*l)) & 3) - 1);
+                }
+            }
+            sum += dot * (y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d[g]));
+        }
+    }
+    *s = sum;
+}
+
+// Decodes one block at a time to F32; there are no hand-written SIMD kernels yet.
+void ggml_vec_dot_fp8_e4m3_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_FP8 == 0);
+    UNUSED(nrc); UNUSED(bs); UNUSED(bx); UNUSED(by);
+    const block_fp8 * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    float weights[QK_FP8];
+    float sum = 0.0f;
+    for (int i = 0; i < n/QK_FP8; ++i) {
+        dequantize_row_fp8_e4m3(&x[i], weights, QK_FP8);
+        float block_sum;
+        ggml_vec_dot_f32(QK_FP8, &block_sum, 0, weights, 0, y + i*QK_FP8, 0, 1);
+        sum += block_sum;
+    }
+    *s = sum;
 }
 
 void ggml_vec_dot_tq2_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {

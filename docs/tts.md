@@ -1,10 +1,15 @@
 # TTS Models
 
+For adapter loading and merged GGUF export, see the [LoRA guide](lora.md).
+
 | Model | Family | Task(s) | Quick Start |
 |---|---|---|---|
+| Audio8 TTS Realistic / Preview 0.6B | `audio8_tts` | `tts`, `clon` | [Audio8 TTS](models/audio8_tts.md) |
 | AuK (experimental) | `auk` | `tts`, `clon`, `gen` editing | [AuK](models/auk.md) |
 | BreezeTTS 2 | `breeze_tts` | `tts`, `clon` | [BreezeTTS 2](models/breeze_tts.md) |
 | Chatterbox | `chatterbox` | `tts`, `clon`, `vc` | [Chatterbox](#chatterbox) |
+| Chatterbox Turbo | `chatterbox_turbo` | `tts` | [Chatterbox Turbo](#chatterbox-turbo) |
+| Chotu-TTS v0.3 | `chotu_tts` | `tts` | [Chotu-TTS](models/chotu_tts.md) |
 | Confucius4-TTS | `confucius4_tts` | `tts`, `clon` | [Confucius4-TTS](#confucius4-tts) |
 | CosyVoice3 | `cosyvoice3` | `tts`, `clon` | [CosyVoice3](models/cosyvoice3.md) |
 | DotTTS | `dots_tts` | `tts`, `clon` | [DotTTS](#dottts) |
@@ -13,22 +18,36 @@
 | F5-TTS | `f5_tts` | `tts`, `clon` | [F5-TTS](models/f5_tts.md) |
 | FireRedAudio | `firered_audio` | `asr`, `tts`, `clon`, `vdes` | [FireRedAudio](models/firered_audio.md) |
 | FireRedTTS3 | `fireredtts3` | `tts`, `clon`, `vdes` | [FireRedTTS3](models/fireredtts3.md) |
+| Fish Audio Drama3 / Drama3-small | `fish_drama3` | `tts`, `clon` | [Drama3](models/fish_drama3.md) |
 | Fish Audio S2 Pro | `fish_audio` | `tts`, `clon` | [Fish Audio S2 Pro](#fish-audio-s2-pro) |
+| GigaEdge TTS | `gigaedge_tts` | `tts` | [GigaEdge TTS](models/gigaedge_tts.md) |
 | GLM-TTS | `glm_tts` | `tts`, `clon` | [GLM-TTS](#glm-tts) |
+| Gradium Phonon | `gradium_phonon` | `tts` | [Gradium Phonon](models/gradium_phonon.md) |
 | Higgs Audio v3 TTS | `higgs_audio_tts` | `tts`, `clon` | [Higgs Audio v3 TTS](models/higgs_audio_tts.md) |
 | IndexTTS2 | `index_tts2` | `tts` | [IndexTTS](models/index_tts2.md) |
 | IndexTTS2.5 | `index_tts2` (variant `2.5`) | `tts` | [IndexTTS](models/index_tts2.md) |
 | Inflect Micro v2 | `inflect_v2` | `tts` | [Inflect v2](#inflect-v2) |
 | Irodori-TTS | `irodori_tts` | `tts`, `vdes` | [Irodori-TTS](#irodori-tts) |
+| Irodori-TTS v5 | `irodori_tts_v5` | `tts`, `clon`, `vdes` | [Irodori-TTS v5](models/irodori_tts_v5.md) |
+| kale-tts-1 (tiny, nano) | `kale_tts` | `tts` | [kale-tts-1](models/kale_tts.md) |
 | Kitten TTS 2 | `kitten_tts2` | `tts`, `clon` | [Kitten TTS 2](models/kitten_tts2.md) |
-| KittenTTS Mini 0.8 | `kitten_tts` | `tts` | [KittenTTS](models/kitten_tts.md) |
+| KittenTTS Mini 0.8 / TTS2 Mini | `kitten_tts` | `tts` | [KittenTTS](models/kitten_tts.md) |
 | Kokoro 82M | `kokoro_tts` | `tts` | [Kokoro 82M](models/kokoro_tts.md) |
 | KugelAudio-0-Open | `kugelaudio` | `tts` | [KugelAudio](models/kugelaudio.md) |
 | LFM2.5-Audio | `lfm2_audio` | `asr`, `tts`, `s2s` | [LFM2.5-Audio](models/lfm2_audio.md) |
+| LFM3-Audio | `lfm3_audio` | `asr`, `tts`, `s2s` | [LFM3-Audio](models/lfm3_audio.md) |
+| Libra-TTS | `libra_tts` | `tts` | [Libra-TTS](community_models/libra_tts.md) |
+| LongCat-AudioDiT2 NAR 3.5B DMDR | `longcat_audiodit2` | `tts`, `clon` | [LongCat-AudioDiT2](models/longcat_audiodit2.md) |
+| M5-TTS 50M VoiceClone / CustomVoice | `m5_tts` | `tts`, `clon` | [M5-TTS](models/m5_tts.md) |
 | MagpieTTS | `magpie_tts` | `tts` | [MagpieTTS](#magpietts), [full guide](models/magpie_tts.md) |
 | Maya1 | `maya1` | `tts`, `vdes` | [Maya1](models/maya1.md) |
+| mesm-tts (Heart v2f/v2f_lite/v2g + 9 Phonon voices) | `mesm_tts` | `tts` | [mesm-tts](models/mesm_tts.md) |
+| Ming 3.0 Audio Tiny | `ming3_audio` | `tts`, `clon`, `s2s` | [Ming Audio](models/ming3_audio.md) |
+| Ming 3.0 TTS 0.5B | `ming3_tts` | `tts`, `clon`, `vdes` | [Ming TTS](models/ming3_tts.md) |
 | MiniMax-H3 | `minimax_h3` | `gen` dialogue audio | [MiniMax-H3](models/minimax_h3.md) |
 | MioTTS | `miotts` | `tts`, `clon` | [MioTTS](models/miotts.md) |
+| MiraTTS | `mira_tts` | `tts`, `clon` | [MiraTTS](models/mira_tts.md) |
+| MOSS-TTSD | `moss_ttsd` | `tts`, `clon` | [MOSS-TTSD](models/moss_ttsd.md) |
 | MOSS-TTS-Local | `moss_tts_local` | `tts`, `clon` | [MOSS-TTS-Local](#moss-tts-local) |
 | MOSS-TTS-Nano | `moss_tts_nano` | `tts`, `clon` | [MOSS-TTS-Nano](#moss-tts-nano) |
 | MOSS-TTS-v1.5 | `moss_tts_v15` | `tts`, `clon` | [MOSS-TTS-v1.5](models/moss_tts_v15.md) |
@@ -39,14 +58,26 @@
 | Piper TTS | `piper_tts` | `tts` | [Piper TTS](models/piper_tts.md) |
 | Plapre 3 | `plapre` | `tts`, `clon` | [Plapre 3](models/plapre.md) |
 | PocketTTS | `pocket_tts` | `tts`, `clon` | [PocketTTS](#pockettts) |
+| PocketTTS Small | `pocket_tts_small` | `tts`, `clon` | [PocketTTS Small](models/pocket_tts_small.md) |
 | Qwen3 TTS | `qwen3_tts` | `tts`, `clon`, `vdes` | [Qwen3 TTS](#qwen3-tts) |
+| Reverb-TTS | `reverb` | `tts`, `clon` | [Reverb-TTS](models/reverb.md) |
 | sanoTTS voice family | `sanotts` | `tts` | [sanoTTS](#sanotts) |
+| Soprano 1.1 80M | `soprano_tts` | `tts` | [Soprano](models/soprano_tts.md) |
+| Sopro TTS | `sopro_tts` | `tts`, `clon` | [Sopro TTS](models/sopro_tts.md) |
 | Supertonic | `supertonic` | `tts` | [Supertonic](#supertonic) |
+| tiny-voca | `tiny_voca` | `tts` | [tiny-voca](models/tiny_voca.md) |
+| VeVo2 | `vevo2` | `tts`, `svc`, `vc`, editing | [VeVo2](models/vevo2.md) |
 | VibeVoice | `vibevoice` | `tts` | [VibeVoice](#vibevoice) |
 | VieNeu-TTS v3 Turbo | `vieneu_v3_turbo` (alias `vietneu_tts`) | `tts`, `clon` | [VieNeu-TTS v3 Turbo](models/vieneu_v3_turbo.md) |
 | VoxCPM1 | `voxcpm1` | `tts`, `clon` | [VoxCPM1](#voxcpm1) |
 | VoxCPM2 | `voxcpm2` | `tts`, `clon`, `vdes` | [VoxCPM2](#voxcpm2) |
+| VoxMel | `voxmel_tts` | `tts`, `clon` | [VoxMel](models/voxmel_tts.md) |
 | Voxtral 4B TTS | `voxtral_tts` | `tts` | [Voxtral TTS](models/voxtral_tts.md) |
+| XTTS v2 | `xtts_v2` | `tts` | [XTTS v2](community_models/xtts_v2.md) |
+| ZipVoice-Distill | `zipvoice` | `tts`, `clon` | [ZipVoice](models/zipvoice.md) |
+| ZONOS2 | `zonos2` | `tts`, `clon` | [ZONOS2](models/zonos2.md) |
+| ZONOS3-Mini | `zonos3` | `tts`, `clon` | [ZONOS3-Mini](models/zonos3.md) |
+| ZONOS3-Small | `zonos3_small` | `tts`, `clon`, `asr` | [ZONOS3-Small](models/zonos3_small.md) |
 
 This page covers speech TTS-style families. MiniMax-H3 appears here for prompt-driven dialogue audio, but it uses the generation route (`--task gen`) rather than the normal speech route (`--task tts`). Detailed route manuals live under `docs/models/` or `docs/models/` when a model needs more space.
 
@@ -66,9 +97,12 @@ Common options:
 | `--voice-id` | Built-in voice id for models with packaged voices. |
 | `--language` | Model language code when the model requires one. |
 | `--text-chunk-size` | Long-form chunk budget in characters. Each model has its own default. |
-| `--seed` | Optional fixed seed. If omitted, models that sample use a random seed unless their upstream default is fixed. |
+| `--seed` | Fixed seed, or `-1` for a fresh random seed per request. Omission preserves the model-specific default. |
 
 ## Chatterbox
+
+> [!WARNING]
+> If SOXR is unavailable, a built-in resampler is used. Output may differ from the SOXR path.
 
 Chatterbox is a voice-clone TTS model with an audio-to-audio voice-conversion path. The upstream Chatterbox family also documents paralinguistic tag tokens in newer variants, but the current audio.cpp integration exposes voice cloning and voice conversion rather than a separate tag-control interface.
 
@@ -78,7 +112,7 @@ Chatterbox is a voice-clone TTS model with an audio-to-audio voice-conversion pa
 | Model directory | `models/chatterbox` |
 | Tasks | `tts`, `clon`, `vc` |
 | Modes | `offline` |
-| Languages | `ar`, `da`, `de`, `el`, `en`, `es`, `fi`, `fr`, `hi`, `it`, `ko`, `ms`, `nl`, `no`, `pl`, `pt`, `sv`, `sw`, `tr` |
+| Languages | `ar`, `da`, `de`, `el`, `en`, `es`, `fi`, `fr`, `hi`, `it`, `ja`, `ko`, `ms`, `nl`, `no`, `pl`, `pt`, `sv`, `sw`, `tr`, `zh` |
 | Voice input | Required reference WAV through `--voice-ref`; VC also requires source audio through `--audio` |
 | Built-in voices | Not exposed by this integration |
 
@@ -89,6 +123,31 @@ audiocpp_cli --task clon --family chatterbox --model models/chatterbox --backend
 ```
 
 `tts` is an alias to the same voice-cloning synthesis path.
+
+Chinese and Japanese follow the reference tokenizer's text preparation:
+
+- `zh`: each Chinese character is written as its Cangjie code, from the
+  `Cangjie5_TC.json` table that every Chatterbox package already carries. The
+  reference also cuts the text into words with pkuseg first; audio.cpp does not,
+  which matches the reference when pkuseg is not installed. Text that is already
+  cut into words with spaces keeps those spaces.
+- `ja`: kana are used as written. Words written with kanji are replaced by their
+  reading in hiragana, which needs the dictionary `chatterbox-ja.dict`; without it,
+  Japanese is accepted in kana only and text with kanji is refused. The reference
+  reads kanji with pykakasi; audio.cpp reads them with IPAdic (MeCab's lattice
+  search over its word and connection costs), so a few readings differ from the
+  reference's.
+
+To build the dictionary (16.7 MB, from IPAdic; Python standard library only):
+
+```bash
+python tools/gguf/chatterbox/chatterbox_ja_dict_prepare.py --fetch build/ipadic --output models/chatterbox/chatterbox-ja.dict
+```
+
+Put it next to the model file (or in a safetensors package directory) under that
+name; a package that embeds a file of that name is used first. IPAdic's licence,
+[`tools/gguf/chatterbox/LICENSE.ipadic`](../tools/gguf/chatterbox/LICENSE.ipadic),
+must travel with the dictionary.
 
 Voice conversion:
 
@@ -142,7 +201,8 @@ settings for subsequent requests in that session.
 | `chatterbox.weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | not set | Weight storage type; defaults to native. |
 | `chatterbox.t3_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | shared setting | T3 weight storage; inherits weight_type. |
 | `chatterbox.multilingual_t3` | `v2`, `v3` | `v2` | Multilingual T3 checkpoint selection. |
-| `chatterbox.conditionals_cache_slots` | integer >= 0 | `1` | Cached speaker conditionals; zero disables reuse. |
+| `chatterbox.conditionals_cache_slots` | integer >= 0 | `1` | Cached speaker conditionals, one per voice and language; zero disables reuse. They survive language changes between multilingual languages (every language but English), so a voice heard in several of them needs a slot per language. |
+| `chatterbox.vc_reference_cache_slots` | integer >= 0 | `1` | Cached voice-conversion target references (`--task vc`), so converting into the same voice again skips preparing it; zero disables reuse. |
 | `chatterbox.mem_saver` | bool | `false` | Release staged runtime components. |
 | `chatterbox.encoder_condition_samples` | integer | `96000` | Tokenizer reference sample limit at 16 kHz; the voice encoder uses the full reference. |
 | `chatterbox.decoder_condition_samples` | integer | `240000` | S3Gen reference sample limit at 24 kHz. |
@@ -163,7 +223,7 @@ own S3Gen/HiFT-vocoder loader code for the flow decoder and vocoder half.
 The package is one self-contained, audio.cpp-native GGUF produced by repacking Resemble AI's
 weights (via the third-party `cstr/chatterbox-turbo-GGUF` conversion published for the CrispASR
 project, MIT-relicensed) with
-[`tools/community_models/chatterbox_turbo/repack_chatterbox_turbo_gguf.py`](../tools/community_models/chatterbox_turbo/repack_chatterbox_turbo_gguf.py)
+[`tools/gguf/chatterbox_turbo_repack.py`](../tools/gguf/chatterbox_turbo_repack.py)
 — see that model's community doc for details.
 
 **Current limitations:** only the built-in default voice baked into the package is supported.
@@ -188,7 +248,7 @@ audiocpp_cli --task tts --family chatterbox_turbo --model models/Chatterbox-Turb
 |---|---|---:|---|
 | `--temperature` | float | `0.8` | T3 sampling temperature. |
 | `--top-p` | float | `0.95` | T3 nucleus sampling limit. |
-| `top_k` (session option) | integer | `1000` | T3 top-k sampling limit. |
+| `--request-option top_k` | integer | `1000` | T3 top-k sampling limit. |
 | `--repetition-penalty` | float | `1.2` | T3 repetition penalty. |
 | `--max-tokens` | integer | `1000` | Maximum generated T3 tokens. |
 
@@ -453,7 +513,7 @@ limitations.
 
 ## Irodori-TTS
 
-Irodori-TTS is Japanese TTS under `--family irodori_tts`. v4 Small is the preferred GGUF-first package and supports no-reference speech, reference-conditioned speech, and instruction-based voice design in one checkpoint. The older 500M v3 and 600M v3 VoiceDesign packages remain supported for existing users. See [Irodori-TTS](models/irodori_tts.md) for v3/v4 differences, GGUF variants, options, and compatibility aliases.
+Irodori-TTS is Japanese TTS under `--family irodori_tts`. v4 Small is the preferred GGUF-first package and supports no-reference speech, reference-conditioned speech, and instruction-based voice design in one checkpoint. The older 500M v3 and 600M v3 VoiceDesign packages remain supported for existing users. See [Irodori-TTS](models/irodori_tts.md) for v3/v4 differences, GGUF variants, options, and compatibility aliases. v5 checkpoints run under `--family irodori_tts_v5`; see [Irodori-TTS v5](models/irodori_tts_v5.md).
 
 ## MagpieTTS
 
@@ -630,13 +690,15 @@ PocketTTS supports built-in voices, voice cloning from reference WAVs, and expor
 
 Use the GGUF package for the desired language. French is available as a distilled six-layer model in BF16 and Q8_0, with packaged voice states such as `cosette`. The `_24l` variants are larger 24-layer, undistilled preview models; French no longer requires the `french_24l` variant.
 
+Greek, including Cypriot Greek, comes from the community fine-tune [myned-ai/pocket-tts-greek](https://huggingface.co/myned-ai/pocket-tts-greek) (CC-BY-4.0), packaged as `pocket_tts_greek_q8_0` and `pocket_tts_greek_bf16` with the `eleni` voice state. Upstream lists eight curated voices (`athina`, `eleni`, `giorgos`, `katerina`, `kostas`, `nikos`, `sophia`, `spyros`; `giorgos` and `sophia` are Cypriot), but the model-manager packages download only `eleni`. The GGUFs embed the model's `greek.yaml` as `config.yaml`, which sets temperature 0.3 and keeps `;`, the Greek question mark, at the end of a prompt instead of replacing it with a period. A Greek GGUF converted without that config falls back to the English defaults. The English voice states do not work with this model; clone any other clean recording instead.
+
 | Field | Value |
 |---|---|
 | Family | `pocket_tts` |
 | Model directory | `models/pocket-tts` |
 | Tasks | `tts`, `clon` |
 | Modes | `offline`, `streaming` |
-| Languages | `english`, `french`, `german`, `italian`, `portuguese`, `spanish` |
+| Languages | `english`, `french`, `german`, `italian`, `portuguese`, `spanish`, `greek` (community) |
 | Voice input | Built-in voice id or reference WAV |
 | Built-in voices | Voice ids depend on the downloaded language package; `alba` is used by the examples |
 
@@ -653,6 +715,15 @@ audiocpp_cli --task tts --family pocket_tts \
   --model models/PocketTTS-GGUF/french/pocket-tts-french-q8_0.gguf \
   --backend cuda --text "Bonjour, bienvenue dans notre bibliotheque." \
   --voice-id cosette --out french.wav
+```
+
+Greek preset voice:
+
+```bash
+audiocpp_cli --task tts --family pocket_tts \
+  --model models/PocketTTS-GGUF/greek/pocket-tts-greek-q8_0.gguf \
+  --backend cuda --text "Καλημέρα σας! Θέλετε να κλείσουμε ένα ραντεβού για αύριο;" \
+  --voice-id eleni --out greek.wav
 ```
 
 Voice clone:
@@ -835,7 +906,76 @@ audiocpp_cli --task tts --family supertonic --model /path/to/supertonic-3 --back
 The legacy request name `speaking_rate` remains accepted for `speed`. Use only
 one name for each request control.
 
+On the CPU backend the ConvNeXt GELUs use the vectorized erf
+(`ggml_gelu_erf_approx`) instead of the scalar `erff` loop; other backends keep
+exact erf. Both are within about one ulp of the true erf, but the last bits
+differ, so CPU output is not byte-identical to the scalar path.
+
+### Q8_0 Package
+
+A Q8_0 package can be made from the F16 package. Every tensor keeps its F16
+package type except the 88 ConvNeXt pointwise kernels of the text encoder, the
+flow (vector estimator) and the vocoder, which become Q8_0 stored as
+`[out, in]` and run as linears. Attention projections, depthwise convs,
+embeddings, norms and the duration predictor stay as they are.
+
+```bash
+names=()
+for b in 0 6 12 18; do for i in 0 1 2 3; do names+=("vector_estimator.vector_estimator.tts.ttl.vector_field.main_blocks.$b.convnext.$i"); done; done
+for b in 2 4 8 10 14 16 20 22; do names+=("vector_estimator.vector_estimator.tts.ttl.vector_field.main_blocks.$b.convnext.0"); done
+for i in 0 1 2 3; do names+=("vector_estimator.vector_estimator.tts.ttl.vector_field.last_convnext.convnext.$i"); done
+for i in 0 1 2 3 4 5; do names+=("text_encoder.tts.ttl.text_encoder.convnext.convnext.$i"); done
+for i in 0 1 2 3 4 5 6 7 8 9; do names+=("vocoder.tts.ae.decoder.convnext.$i"); done
+args=()
+for n in "${names[@]}"; do
+  args+=(--keep-type "weights/$n.pwconv1.weight=q8_0" --keep-type "weights/$n.pwconv2.weight=q8_0")
+done
+audiocpp_gguf --input supertonic-3-f16.gguf --output supertonic-3-q8_0.gguf --type orig "${args[@]}" --overwrite
+```
+
+| Package | Size | Tensors |
+|---|---:|---|
+| `supertonic-3-f16.gguf` | 313 MB | 524 F32, 174 F16, 72 I64 |
+| `supertonic-3-q8_0.gguf` | 193 MB | 504 F32, 106 F16, 88 Q8_0, 72 I64 |
+
+CPU synthesis time for 17.8 s of speech (one voice, without model load, median
+of 3 or 5 runs); `optimized_v1` is `--backend-impl optimized_v1`:
+
+| CPU, threads | F16 | Q8_0 | Q8_0, `optimized_v1` |
+|---|---:|---:|---:|
+| Xeon Gold 5412U, 8 | 2.55 s | 2.10 s | 1.18 s |
+| Xeon Gold 5412U, 16 | 1.92 s | 1.51 s | 0.86 s |
+| Ryzen 9 5950X (AVX2), 7 | 2.91 s | 2.31 s | 2.21 s |
+| Ryzen 9 5950X (AVX2), 14 | 2.17 s | 1.89 s | 1.95 s |
+
+Peak RSS drops from 345 MB to 233 MB.
+
+Quality, ten preset voices reading the same 42-word Russian text (420 words),
+transcribed with GigaAM-v4: F16 has 4 word errors, Q8_0 1 (default kernels) or
+2 (`optimized_v1`) on the Xeon and 0 on the Ryzen, at the same places where F16
+also errs. Durations equal the F16 ones to the sample. Waveforms drift, since
+the flow amplifies any rounding: correlation with the F16 output averages 0.88
+(spectral correlation 0.96); F16 with another seed gives 0.02 (0.49).
+
+GPU backends: on CUDA (RTX 5060 Ti) and Metal (Apple M1) both packages load
+and run with no unsupported ops, and the F16 package output is byte-identical
+to the previous runtime on both. Synthesis time for the same 17.8 s,
+median of 3:
+
+| Backend | F16 | Q8_0 |
+|---|---:|---:|
+| CUDA, RTX 5060 Ti | 0.336 s | 0.310 s |
+| Metal, Apple M1 | 0.87 s | 0.81 s |
+
+Word errors with the Q8_0 package: CUDA 2 of 420 (F16 3), Metal 3 of 168 on
+four voices (F16 2), all in phrases where F16 also errs. On both backends the
+durations differ from the CPU ones by a few milliseconds (up to 8 ms), with the
+F16 package as well.
+
 ## VibeVoice
+
+> [!WARNING]
+> If SOXR is unavailable, a built-in resampler is used. Output may differ from the SOXR path.
 
 VibeVoice is a long-form multi-speaker TTS model, available in 1.5B and 7B sizes. Prompts use speaker-labeled lines, and speaker reference WAVs are provided in the same order as the speaker ids.
 
@@ -962,6 +1102,10 @@ audiocpp_cli --task tts --family voxcpm1 --model models/VoxCPM1-GGUF/voxcpm-0.5b
 | `--voice-ref` | WAV path | not set | Reference speaker audio. |
 | `--reference-text` | text | empty string | Transcript for the reference audio (clone prompting). |
 | `--mode` | `offline`, `streaming` | `offline` | Full-output or streaming run mode; streaming requires `retry_badcase=false`. |
+| `--session-option voxcpm1.vae_tile_frames=128` | integer >= 0 | `0` | Tile offline waveform decoding with automatic left context. Zero disables tiling. Incremental streaming uses its own convolution history. |
+| `--session-option voxcpm1.vae_tile_overlap_frames=32` | integer >= 0 | `automatic` | Left context for causal decoding. In latent frames. Requires the corresponding tile size. Omit to use the minimum safe context. |
+| `--session-option voxcpm1.vae_encode_tile_frames=32` | integer >= 0 | `0` | Retained latent frames per reference or prompt encoder tile. **Keep `0` to reproduce untiled results.** Smaller tiles can reduce encoder memory but repeat more computation. Rounding differences in the encoded voice can change the generated speech and its duration even with the same seed. |
+| `--session-option voxcpm1.vae_encode_tile_overlap_frames=32` | integer >= 0 | `automatic` | Left context for each encoder tile. In latent frames. Requires the corresponding tile size. Omit to use the minimum safe context. |
 | `--session-option voxcpm1.mem_saver=true\|false` | bool | `false` | Use tighter graph workspaces and release MiniCPM/AudioVAE request graphs after completion to reduce resident VRAM. |
 | `--session-option voxcpm1.prompt_cache_slots=<n>` | integer | `1` | Prompt and prompt-audio embedding cache slots. Set to `0` to disable prompt caching. |
 | `--max-tokens` | integer | `4096` | Maximum generated AR tokens. |
@@ -970,7 +1114,12 @@ audiocpp_cli --task tts --family voxcpm1 --model models/VoxCPM1-GGUF/voxcpm-0.5b
 
 ## VoxCPM2
 
+> [!WARNING]
+> If SOXR is unavailable, a built-in resampler is used. Output may differ from the SOXR path.
+
 VoxCPM2 supports plain TTS, voice design, controllable voice cloning, and an ultimate-clone style that uses both prompt audio and transcript. The CLI expresses voice design with the same text convention as the upstream examples: put the voice/style description in parentheses at the start of `--text`.
+
+[VocalRender-Pro](models/vocalrender.md) is a Mandarin score-conditioned singing fine-tune of VoxCPM2. It uses the `voxcpm2` family and has a separate installable GGUF package; see its guide for score tokens, reference-audio requirements, and a working CLI example.
 
 | Field | Value |
 |---|---|
@@ -1040,9 +1189,18 @@ audiocpp_cli --task tts --family voxcpm2 --model models/VoxCPM2 --backend cuda -
 | `stream_chunk_policy` | `grow`, `fixed` | `grow` | Streaming only. Grow emits one patch first, then doubles toward `stream_frames_per_event`; fixed waits for the configured patch count. |
 | `stream_frames_per_event` | integer >= 1 | `4` | Maximum generated latent patches per streaming audio event. Set to `1` for the original one-patch cadence. Ignored offline. |
 | `prompt_text` | text | not set | Transcript for continuation prompt audio, distinct from the base voice reference. |
+| `ultimate_clone` | bool | `false` | Use the voice reference itself as the continuation prompt, with `reference_text` or `prompt_text` as its transcript. Requires both reference audio and its transcript; cannot be combined with explicit prompt audio. Omitted/false preserves existing prompt selection. |
 | `chunk_strategy` | `continuation`, `stateless` | `continuation` | Long-form continuation or independent generation per chunk. Offline only. |
 | `text_chunk_size` | integer | `2048` | Framework long-form text chunk size. Offline only. |
 | `text_chunk_mode` | `default`, `tag_aware`, `japanese`, `endline` | `tag_aware` | Framework text chunking mode. Offline only. |
+
+For ultimate cloning, add `--request-option ultimate_clone=true` to a voice-clone
+request with `--voice-ref` and `--reference-text`. This uses continuation
+conditioning rather than reference-only cloning, in both offline and streaming
+modes. Existing explicit prompt audio with `prompt_text` remains supported when
+`ultimate_clone` is omitted or false. Encoded prompts use the existing in-memory
+cache; increase `voxcpm2.prompt_cache_slots` to retain multiple reference/prompt
+combinations in a session.
 
 ### Session Options (use with `--session-option`)
 
@@ -1052,14 +1210,28 @@ audiocpp_cli --task tts --family voxcpm2 --model models/VoxCPM2 --backend cuda -
 | `voxcpm2.audiovae_weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | not set | AudioVAE weight storage; defaults independently to native, not the shared weight_type. |
 | `voxcpm2.prompt_cache_slots` | integer >= 0 | `1` | Cached encoded prompt slots; zero disables reuse. |
 | `voxcpm2.mem_saver` | bool | `true` | Release staged runtime graphs. |
-| `voxcpm2.weight_context_mb` | integer >= 1 | `3072` | Context or graph arena size in MiB. |
-| `voxcpm2.text_embedding_graph_arena_mb` | integer >= 1 | `64` | Host graph-metadata arena size in MiB; legacy `text_embedding_graph_context_mb` accepted with the same family prefix. |
-| `voxcpm2.lm_step_graph_arena_mb` | integer >= 1 | `1024` | Host graph-metadata arena size in MiB; legacy `lm_step_graph_context_mb` accepted with the same family prefix. |
-| `voxcpm2.projection_graph_arena_mb` | integer >= 1 | `256` | Host graph-metadata arena size in MiB; legacy `projection_graph_context_mb` accepted with the same family prefix. |
-| `voxcpm2.local_encoder_graph_arena_mb` | integer >= 1 | `512` | Host graph-metadata arena size in MiB; legacy `local_encoder_graph_context_mb` accepted with the same family prefix. |
-| `voxcpm2.dit_graph_arena_mb` | integer >= 1 | `1024` | Host graph-metadata arena size in MiB; legacy `dit_graph_context_mb` accepted with the same family prefix. |
-| `voxcpm2.audiovae_weight_context_mb` | integer >= 1 | `768` | Context or graph arena size in MiB. |
-| `voxcpm2.audiovae_graph_arena_mb` | integer >= 1 | `1024` | Host graph-metadata arena size in MiB; legacy `audiovae_graph_context_mb` accepted with the same family prefix. |
-| `voxcpm2.audiovae_encoder_graph_arena_mb` | integer >= 1 | `1024` | Host graph-metadata arena size in MiB; legacy `audiovae_encoder_graph_context_mb` accepted with the same family prefix. |
-| `voxcpm2.audiovae_latent_capacity` | integer >= 1 | not set | Optional reserved latent frame capacity; omitted selects automatically. |
+| `voxcpm2.vae_tile_frames` | integer >= 0 | `0` | Decode in latent-frame tiles with automatic left context. Try `128` to reduce peak decoder memory. Zero disables tiling. The previous name `voxcpm2.audiovae_tile_frames` is also accepted. |
+| `voxcpm2.vae_tile_overlap_frames` | integer >= 0 | `automatic` | Left context for causal decoding. In latent frames. Requires the corresponding tile size. Omit to use the minimum safe context. |
+| `voxcpm2.vae_encode_tile_frames` | integer >= 0 | `0` | Retained latent frames per reference or prompt encoder tile. **Keep `0` to reproduce untiled results.** Smaller tiles can reduce encoder memory but repeat more computation. Rounding differences in the encoded voice can change the generated speech and its duration even with the same seed. |
+| `voxcpm2.vae_encode_tile_overlap_frames` | integer >= 0 | `automatic` | Left context for each encoder tile. In latent frames. Requires the corresponding tile size. Omit to use the minimum safe context. |
+| `voxcpm2.perf_mode` | `off`, `cuda_perf` | `off` | `cuda_perf` packs QKV and gate/up projections using their existing weight dtype. May change numerical results and generated audio; `off` preserves standard execution. |
+| `voxcpm2.lora` | directory or checkpoint file | not set | Native LoRA weights with adjacent `lora_config.json`; merged at session creation without changing the AudioVAE. |
+| `voxcpm2.lora_scale` | finite float | `1` | Multiplier for the adapter's configured alpha/r scaling. |
+| `voxcpm2.weight_context_mb` | integer >= 1 | `8` | Context or graph arena size in MiB. |
+| `voxcpm2.text_embedding_graph_arena_mb` | integer >= 1 | `32` | Host graph-metadata arena size in MiB; legacy `text_embedding_graph_context_mb` accepted with the same family prefix. |
+| `voxcpm2.lm_step_graph_arena_mb` | integer >= 1 | `32` | Host graph-metadata arena size in MiB; legacy `lm_step_graph_context_mb` accepted with the same family prefix. |
+| `voxcpm2.projection_graph_arena_mb` | integer >= 1 | `32` | Host graph-metadata arena size in MiB; legacy `projection_graph_context_mb` accepted with the same family prefix. |
+| `voxcpm2.local_encoder_graph_arena_mb` | integer >= 1 | `32` | Host graph-metadata arena size in MiB; legacy `local_encoder_graph_context_mb` accepted with the same family prefix. |
+| `voxcpm2.dit_graph_arena_mb` | integer >= 1 | `32` | Host graph-metadata arena size in MiB; legacy `dit_graph_context_mb` accepted with the same family prefix. |
+| `voxcpm2.audiovae_weight_context_mb` | integer >= 1 | `8` | Context or graph arena size in MiB. |
+| `voxcpm2.audiovae_graph_arena_mb` | integer >= 1 | `32` | Host graph-metadata arena size in MiB; legacy `audiovae_graph_context_mb` accepted with the same family prefix. |
+| `voxcpm2.audiovae_encoder_graph_arena_mb` | integer >= 1 | `32` | Host graph-metadata arena size in MiB; legacy `audiovae_encoder_graph_context_mb` accepted with the same family prefix. |
+| `voxcpm2.audiovae_latent_capacity` | integer >= 1 | not set | Optional decoder graph reservation in latent frames, reused by shorter requests and doubled when exceeded; omitted builds the graph at each request's own frame count. |
+| `voxcpm2.exec_plan` | JSON string | `{}` | Component `audiovae`: `impl` is `default`/`ggml`; `backend`, if supplied, must match the session; no artifacts. `params.threads` is a nonnegative int. Positive values require a CPU session and create a dedicated AudioVAE backend, enabling streaming decode overlap; also controls offline decoding and prompt encoding threads. Omitted/0 shares the session backend. |
 | `voxcpm2.audiovae_encoder_sample_capacity` | integer >= 1 | `240000` | Reserved encoder sample capacity. |
+
+For a CPU session with a four-thread AudioVAE worker, add:
+
+```bash
+--session-option 'voxcpm2.exec_plan={"audiovae":{"impl":"ggml","backend":"cpu","params":{"threads":4}}}'
+```

@@ -1,8 +1,10 @@
 # Piper TTS
 
-`piper_tts` provides native GGML inference for Piper VITS voices. The initial
-package is the English `en_US-lessac-medium` voice and produces 22.05 kHz mono
-audio. eSpeak-ng supplies the phonemes; ONNX Runtime is not used at inference.
+`piper_tts` provides native GGML inference for Piper VITS voices. The packaged
+voice is the English `en_US-lessac-medium` (22.05 kHz mono). Locally converted
+voices may also use the low (16 kHz), medium, and high architectures; the
+output sample rate follows the voice. eSpeak-ng supplies the phonemes; ONNX
+Runtime is not used at inference.
 
 ## Install
 
@@ -39,13 +41,17 @@ audiocpp_cli --task tts --family piper_tts \
 |---|---|
 | `piper_tts.espeak_library_path` | Explicit path to the eSpeak-ng shared library. |
 | `piper_tts.espeak_data_path` | Explicit path to `espeak-ng-data`. |
-| `piper_tts.exec_plan` | JSON object of component execution plans. Default `{}` keeps existing execution. Select the RKNN decoder with `{"decoder":{"impl":"rknn","artifacts":{"main":"/models/decoder.rknn"}}}`, and pin the duration stages to the host with `{"duration_encoder":{"backend":"cpu"},"duration_flows":{"backend":"cpu"}}`. No params. RKNN requires `ENGINE_ENABLE_RKNN=ON`; see [Rockchip NPU](../build/rockchip-npu.md#component-execution-plans). |
+| `piper_tts.exec_plan` | JSON object of component execution plans. Default `{}` keeps existing execution. Select the RKNN decoder with `{"decoder":{"impl":"rknn","artifacts":{"main":"/models/decoder.rknn"}}}`, move the duration encoder onto the NPU over a comma-separated ladder of per-width engines with `{"duration_encoder":{"impl":"rknn","artifacts":{"main":"/models/enc_n128.rknn,/models/enc_n192.rknn"}}}` (narrow bins only: wide widths drift the duration sum; chunks above the widest engine stay on ggml), and pin the duration stages to the host with `{"duration_encoder":{"backend":"cpu"},"duration_flows":{"backend":"cpu"}}`. No params. RKNN requires `ENGINE_ENABLE_RKNN=ON`; see [Rockchip NPU](../build/rockchip-npu.md#component-execution-plans). |
 
 On RK3588 the decoder is 75% of the runtime, so the NPU path is worth the extra file: measured
 RTF 0.198 → 0.0696 and peak RSS 299 → 175 MB on `en_US-lessac-medium`.
 
 The two duration stages are components of the same option, so each can run on the host while the
-decoder stays on the device. `duration_encoder` already runs on the host on CUDA by default: host
+decoder stays on the device. `duration_encoder` can also run on the NPU
+(`impl: rknn`, a comma-separated ladder of per-width engines from the decoder's producer script
+with `--encoder`): the narrow bins measure 1.25-1.35x over the host encoder, wide bins are slower
+and shift the duration sum, so keep the ladder narrow and let the fallback cover the rest.
+`duration_encoder` already runs on the host on CUDA by default: host
 duration alignment keeps small TF32 differences from being amplified by `expand_prior` while the
 expensive decoder stays on the device. `duration_flows` runs on the device by default, and it is
 the stage worth watching on a device backend, because the flows are the sampler: a rounding
@@ -65,8 +71,17 @@ render-affecting, not as a free performance knob.
 Download an ONNX voice and its matching `.onnx.json` configuration from
 [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices), then run:
 
+The converter supports **single-speaker English** voices at any quality tier
+and infers the architecture (channels, upsample stages, resblock layout,
+duration flows) from the ONNX tensors, storing it in the converted
+`config.json`. Multi-speaker voices (for example LibriTTS) and non-English
+voices are rejected with an explicit error until runtime support lands; the
+RKNN decoder sidecar remains specific to the Lessac medium voice. The runtime
+accepts FP32 (`orig`) Piper weights only; quantized GGUFs are not supported
+for this family.
+
 ```bash
-python tests/piper_tts/convert_piper_onnx.py \
+python tools/gguf/piper_tts_onnx_weights_prepare.py \
   --onnx en_US-lessac-medium.onnx \
   --config en_US-lessac-medium.onnx.json \
   --output-dir piper-lessac-converted

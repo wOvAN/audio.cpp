@@ -1,6 +1,10 @@
 #include "engine/community_models/fish_drama3/tower.h"
+#include "prefill_snapshot.h"
+#include "lora.h"
+#include "engine/framework/runtime/lora_runtime.h"
 
 #include "engine/framework/core/backend.h"
+#include "engine/framework/core/prepared_graph.h"
 #include "engine/framework/core/backend_weight_store.h"
 
 #include <ggml-alloc.h>
@@ -23,6 +27,7 @@ struct ContextDeleter {
 };
 
 struct LayerWeights {
+    runtime::LoraProjection qkv_lora, output_lora;
     ggml_tensor * embedding = nullptr;
     ggml_tensor * enorm = nullptr;
     ggml_tensor * hnorm = nullptr;
@@ -43,8 +48,9 @@ struct LayerWeights {
 };
 
 struct LayerGraph {
-    std::unique_ptr<ggml_context, ContextDeleter> context;
-    ggml_gallocr_t allocator = nullptr;
+    LayerGraph(core::ExecutionContext & execution, size_t bytes, size_t nodes)
+        : prepared(execution, {"drama3_tower", bytes, nodes}), graph(prepared.graph()) {}
+    core::PreparedGraph prepared;
     ggml_cgraph * graph = nullptr;
     ggml_tensor * hidden = nullptr;
     ggml_tensor * codes = nullptr;
@@ -54,21 +60,15 @@ struct LayerGraph {
     ggml_tensor * attention_mask = nullptr;
     ggml_tensor * output = nullptr;
     ggml_tensor * logits = nullptr;
+    ggml_tensor * uniforms = nullptr;
+    ggml_tensor * sampling = nullptr;
     std::vector<ggml_tensor *> book_codes;
-    ggml_backend_t backend = nullptr;
-
-    ~LayerGraph() {
-        if (graph && backend) core::release_backend_graph_resources(backend, graph, true);
-        if (allocator) ggml_gallocr_free(allocator);
-    }
 };
 
 ggml_tensor * gemma_norm(ggml_context * context, ggml_tensor * input,
                          ggml_tensor * weight, float epsilon) {
     input = ggml_cont(context, input);
-    if (weight->type != GGML_TYPE_F32) weight = ggml_cast(context, weight, GGML_TYPE_F32);
-    return ggml_mul(context, ggml_rms_norm(context, input, epsilon),
-                    ggml_scale_bias(context, weight, 1.0F, 1.0F));
+    return ggml_mul(context, ggml_rms_norm(context, input, epsilon), weight);
 }
 
 ggml_tensor * columns(ggml_context * context, ggml_tensor * input,
@@ -105,7 +105,10 @@ class Drama3Tower::Impl {
 public:
     Impl(std::shared_ptr<const assets::TensorSource> source, Drama3TowerConfig config,
          core::ExecutionContext & execution, int64_t capacity, size_t prefill_cache_bytes)
-        : config_(std::move(config)), execution_(execution), capacity_(capacity), prefill_cache_budget_(prefill_cache_bytes) {
+        : config_(std::move(config)), execution_(execution), capacity_(capacity),
+          lora_(execution.backend(), {config_.lora, config_.lora_root, config_.lora_max_rank, config_.lora_scale, true},
+                read_tower_lora),
+          prefill_cache_budget_(prefill_cache_bytes) {
         const auto & c = config_;
         if (!source || capacity <= 0 || c.hidden_size <= 0 || c.heads <= 0 || c.kv_heads <= 0 ||
             c.heads % c.kv_heads || c.shared_layers <= 0 || c.residual_layers != 9 ||
@@ -117,7 +120,12 @@ public:
                                                {10 * c.codebook_size, c.hidden_size});
         store_ = std::make_unique<core::BackendWeightStore>(execution.backend(), execution.backend_type(),
                                                           "drama3.tower", 4 * 1024 * 1024);
-        const auto load = [&](const std::string & name, std::initializer_list<int64_t> shape) {
+        const auto load = [&](const std::string & name, std::initializer_list<int64_t> shape, bool fold_gemma_scale = false) {
+            if (fold_gemma_scale) {
+                auto values = source->require_f32(name, shape);
+                for (auto & value : values) value += 1.0F;
+                return store_->make_f32(core::TensorShape::from_dims(shape), std::move(values)).tensor;
+            }
             return store_->load_tensor(*source, name, assets::TensorStorageType::Native, shape).tensor;
         };
         for (int64_t index = 0; index < c.shared_layers + c.residual_layers; ++index) {
@@ -128,27 +136,32 @@ public:
             LayerWeights w;
             w.embedding = load(prefix + (shared ? ".semantic_embedding.weight" : ".codebook_embedding.weight"),
                                {c.codebook_size, c.hidden_size});
-            w.enorm = load(prefix + ".enorm.weight", {c.hidden_size});
-            w.hnorm = load(prefix + ".hnorm.weight", {c.hidden_size});
+            w.enorm = load(prefix + ".enorm.weight", {c.hidden_size}, true);
+            w.hnorm = load(prefix + ".hnorm.weight", {c.hidden_size}, true);
             w.eh = load(prefix + ".eh_proj.weight", {c.hidden_size, 2 * c.hidden_size});
-            w.final_norm = load(prefix + ".final_layernorm.weight", {c.hidden_size});
+            w.final_norm = load(prefix + ".final_layernorm.weight", {c.hidden_size}, true);
             const std::string transformer = prefix + ".transformer_layer";
-            w.input_norm = load(transformer + ".attention_norm.weight", {c.hidden_size});
-            w.post_norm = load(transformer + ".ffn_norm.weight", {c.hidden_size});
+            w.input_norm = load(transformer + ".attention_norm.weight", {c.hidden_size}, true);
+            w.post_norm = load(transformer + ".ffn_norm.weight", {c.hidden_size}, true);
             const int64_t query_width = c.heads * c.head_dim;
             const int64_t kv_width = c.kv_heads * c.head_dim;
             w.qkv = load(transformer + ".attention.wqkv.weight", {2 * query_width + 2 * kv_width, c.hidden_size});
-            w.q_norm = load(transformer + ".attention.q_norm.weight", {c.head_dim});
-            w.k_norm = load(transformer + ".attention.k_norm.weight", {c.head_dim});
+            w.q_norm = load(transformer + ".attention.q_norm.weight", {c.head_dim}, true);
+            w.k_norm = load(transformer + ".attention.k_norm.weight", {c.head_dim}, true);
             w.output = load(transformer + ".attention.wo.weight", {c.hidden_size, query_width});
             w.gate = load(transformer + ".feed_forward.w1.weight", {c.intermediate_size, c.hidden_size});
             w.up = load(transformer + ".feed_forward.w3.weight", {c.intermediate_size, c.hidden_size});
             w.down = load(transformer + ".feed_forward.w2.weight", {c.hidden_size, c.intermediate_size});
             if (!shared) w.head = load("audio_decoder_mtp.heads." + std::to_string(local_index) + ".weight",
                                       {c.codebook_size, c.hidden_size});
+            const auto attention = std::string(shared ? "shared_layers." : "residual_layers.") +
+                std::to_string(local_index) + ".transformer_layer.attention.";
+            w.qkv_lora = lora_.bind(*store_, attention + "wqkv", w.qkv);
+            w.output_lora = lora_.bind(*store_, attention + "wo", w.output);
             layers_.push_back(w);
         }
         store_->upload();
+        lora_.finish_binding();
         ggml_init_params params{1024 * 1024, nullptr, true};
         cache_context_.reset(ggml_init(params));
         for (auto & layer : layers_) {
@@ -164,12 +177,31 @@ public:
     }
 
     ~Impl() {
+        frame_graphs_ = {};
         prefill_graphs_.clear();
         graphs_.clear();
         if (cache_buffer_) ggml_backend_buffer_free(cache_buffer_);
     }
 
+    void select_lora(const std::string & id) { lora_.select(id); }
+
     void reset() { ggml_backend_buffer_clear(cache_buffer_, 0); }
+
+    size_t prefill_snapshot_bytes() const { return snapshot_size(prompt_state_tensors()); }
+    std::vector<std::byte> capture_prefill() const { return capture_snapshot(prompt_state_tensors()); }
+    void restore_prefill(const std::vector<std::byte> & snapshot) {
+        restore_snapshot(prompt_state_tensors(), snapshot);
+    }
+
+    std::vector<ggml_tensor *> prompt_state_tensors() const {
+        std::vector<ggml_tensor *> tensors;
+        tensors.reserve(layers_.size() * 2);
+        for (const auto & layer : layers_) {
+            tensors.push_back(layer.key_cache);
+            tensors.push_back(layer.value_cache);
+        }
+        return tensors;
+    }
 
     void release_prefill_graphs() {
         prefill_graphs_.clear();
@@ -200,7 +232,7 @@ public:
         return result;
     }
 
-    void prefill(const std::vector<float> & input, const std::vector<Drama3Frame> & frames) {
+    void prefill(const std::vector<float> & input, const std::vector<Drama3Frame> & frames, int64_t prefix) {
         if (frames.empty() || input.size() != frames.size() * static_cast<size_t>(config_.hidden_size)) {
             throw std::runtime_error("Drama 3 tower prompt hidden size mismatch");
         }
@@ -208,7 +240,9 @@ public:
         // cache entry is filled by generation, after the semantic draw.
         const int64_t steps = static_cast<int64_t>(frames.size()) - 1;
         if (steps == 0) return;
-        if (steps > capacity_) throw std::runtime_error("Drama 3 tower prefill exceeds cache length");
+        if (prefix < 0 || prefix > capacity_ || steps > capacity_ - prefix) {
+            throw std::runtime_error("Drama 3 tower prefill exceeds cache length");
+        }
         std::vector<float> hidden(input.begin(), input.begin() + steps * config_.hidden_size);
         std::vector<Drama3Frame> current(frames.begin(), frames.end() - 1);
         std::vector<float> masks(static_cast<size_t>(steps));
@@ -221,12 +255,15 @@ public:
         ggml_backend_tensor_set(graph->label_mask, masks.data(), 0, masks.size() * sizeof(float));
         ggml_backend_tensor_set(graph->extra, extra.data(), 0, extra.size() * sizeof(float));
         std::vector<int32_t> positions(static_cast<size_t>(steps));
-        for (int64_t row = 0; row < steps; ++row) positions[row] = static_cast<int32_t>(row);
+        for (int64_t row = 0; row < steps; ++row) positions[row] = static_cast<int32_t>(prefix + row);
         ggml_backend_tensor_set(graph->positions, positions.data(), 0, positions.size() * sizeof(int32_t));
         std::vector<ggml_fp16_t> attention_mask(static_cast<size_t>(capacity_ * steps));
         const auto negative_infinity = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
-        for (int64_t row = 0; row < steps; ++row) for (int64_t key = 0; key < capacity_; ++key) {
-            attention_mask[row * capacity_ + key] = key <= row ? ggml_fp32_to_fp16(0) : negative_infinity;
+        for (int64_t row = 0; row < steps; ++row) {
+            const int64_t position = prefix + row;
+            for (int64_t key = 0; key < capacity_; ++key) {
+                attention_mask[row * capacity_ + key] = key <= position ? ggml_fp32_to_fp16(0) : negative_infinity;
+            }
         }
         ggml_backend_tensor_set(graph->attention_mask, attention_mask.data(), 0, attention_mask.size() * sizeof(ggml_fp16_t));
         for (size_t book = 0; book < graph->book_codes.size(); ++book) {
@@ -236,9 +273,7 @@ public:
             }
             ggml_backend_tensor_set(graph->book_codes[book], codes.data(), 0, codes.size() * sizeof(int32_t));
         }
-        if (core::compute_backend_graph(execution_.backend(), graph->graph, nullptr, "drama3.tower.prefill") != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("Drama 3 tower prefill computation failed");
-        }
+        graph->prepared.compute();
         // Prefill only populates the layer caches. The last backbone row, not
         // this hidden output, seeds generation. Keep all intermediates on GPU.
         ggml_backend_synchronize(execution_.backend());
@@ -256,6 +291,15 @@ public:
         for (int32_t code : codes) {
             if (code < 0 || code >= config_.codebook_size) throw std::runtime_error("Drama 3 code is outside the codebook");
         }
+        // On CUDA the inputs go up on the backend's stream behind the previous layer; the compute below orders after them,
+        // and the host buffers stay alive until the reads at the end have synchronized. Other backends (Vulkan stages every
+        // copy of unpinned host memory and synchronizes) keep the synchronous upload.
+        auto * backend = execution_.backend();
+        const bool queued = execution_.backend_type() == core::BackendType::Cuda;
+        const auto upload = [&](ggml_tensor * tensor, const void * data, size_t bytes) {
+            if (queued) ggml_backend_tensor_set_async(backend, tensor, data, 0, bytes);
+            else ggml_backend_tensor_set(tensor, data, 0, bytes);
+        };
         std::unique_ptr<LayerGraph> temporary;
         LayerGraph * graph = nullptr;
         if (steps == 1) {
@@ -265,18 +309,18 @@ public:
             temporary = build_graph(layer, steps);
             graph = temporary.get();
         }
-        ggml_backend_tensor_set(graph->hidden, hidden.data(), 0, hidden.size() * sizeof(float));
-        ggml_backend_tensor_set(graph->codes, codes.data(), 0, codes.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(graph->label_mask, masks.data(), 0, masks.size() * sizeof(float));
+        upload(graph->hidden, hidden.data(), hidden.size() * sizeof(float));
+        upload(graph->codes, codes.data(), codes.size() * sizeof(int32_t));
+        upload(graph->label_mask, masks.data(), masks.size() * sizeof(float));
+        std::vector<float> zero;
         if (graph->extra) {
-            std::vector<float> zero;
             if (extra.empty()) zero.resize(hidden.size(), 0.0F);
             const auto & values = extra.empty() ? zero : extra;
-            ggml_backend_tensor_set(graph->extra, values.data(), 0, values.size() * sizeof(float));
+            upload(graph->extra, values.data(), values.size() * sizeof(float));
         }
         std::vector<int32_t> positions(static_cast<size_t>(steps));
         for (int64_t row = 0; row < steps; ++row) positions[row] = static_cast<int32_t>(position + row);
-        ggml_backend_tensor_set(graph->positions, positions.data(), 0, positions.size() * sizeof(int32_t));
+        upload(graph->positions, positions.data(), positions.size() * sizeof(int32_t));
         std::vector<ggml_fp16_t> attention_mask(static_cast<size_t>(capacity_ * steps));
         const auto negative_infinity = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
         for (int64_t row = 0; row < steps; ++row) {
@@ -284,23 +328,116 @@ public:
                 attention_mask[row * capacity_ + key] = key <= position + row ? ggml_fp32_to_fp16(0) : negative_infinity;
             }
         }
-        ggml_backend_tensor_set(graph->attention_mask, attention_mask.data(), 0, attention_mask.size() * sizeof(ggml_fp16_t));
-        if (core::compute_backend_graph(execution_.backend(), graph->graph, nullptr, "drama3.tower") != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("Drama 3 tower computation failed");
-        }
+        upload(graph->attention_mask, attention_mask.data(), attention_mask.size() * sizeof(ggml_fp16_t));
+        graph->prepared.compute();
         Drama3TowerOutput result;
         result.hidden = core::read_tensor_f32(graph->output);
         if (graph->logits) result.logits = core::read_tensor_f32(graph->logits);
         return result;
     }
 
+    Drama3Frame run_frame(const std::vector<float> & hidden, const Drama3Frame & current,
+                         int32_t semantic_code, int64_t position, float temperature,
+                         int top_k, float top_p, const std::array<float, 9> & uniforms) {
+        if (hidden.size() != static_cast<size_t>(config_.hidden_size) || position < 0 || position >= capacity_ ||
+            semantic_code < 0 || semantic_code >= config_.codebook_size)
+            throw std::runtime_error("invalid Drama 3 tower frame input");
+        const bool greedy = temperature == 0 || top_k == 1;
+        auto & cached = frame_graphs_[greedy ? 0 : 1];
+        if (!cached) cached = build_frame_graph(greedy);
+        auto & graph = *cached;
+        const auto extra = shared_input({current});
+        const float mask = 1;
+        const auto pos = static_cast<int32_t>(position);
+        const std::array<float, 3> parameters{greedy ? 1.0F : 1.0F / temperature, top_p, static_cast<float>(top_k)};
+        std::vector<ggml_fp16_t> attention_mask(static_cast<size_t>(capacity_), ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity()));
+        std::fill_n(attention_mask.begin(), position + 1, ggml_fp32_to_fp16(0));
+        ggml_backend_tensor_set_async(execution_.backend(), graph.hidden, hidden.data(), 0, hidden.size() * sizeof(float));
+        ggml_backend_tensor_set_async(execution_.backend(), graph.codes, &semantic_code, 0, sizeof(semantic_code));
+        ggml_backend_tensor_set_async(execution_.backend(), graph.extra, extra.data(), 0, extra.size() * sizeof(float));
+        ggml_backend_tensor_set_async(execution_.backend(), graph.label_mask, &mask, 0, sizeof(mask));
+        ggml_backend_tensor_set_async(execution_.backend(), graph.positions, &pos, 0, sizeof(pos));
+        ggml_backend_tensor_set_async(execution_.backend(), graph.attention_mask, attention_mask.data(), 0, attention_mask.size() * sizeof(ggml_fp16_t));
+        if (!greedy) {
+            ggml_backend_tensor_set_async(execution_.backend(), graph.sampling, parameters.data(), 0, sizeof(parameters));
+            ggml_backend_tensor_set_async(execution_.backend(), graph.uniforms, uniforms.data(), 0, sizeof(uniforms));
+        }
+        graph.prepared.compute();
+        const auto codes = core::read_tensor_f32(graph.output);
+        Drama3Frame result{};
+        result[0] = config_.semantic_begin + semantic_code;
+        result[1] = semantic_code;
+        for (size_t book = 0; book < codes.size(); ++book) result[book + 2] = static_cast<int32_t>(codes[book]);
+        return result;
+    }
+
     Drama3TowerConfig config_;
 
 private:
+    std::unique_ptr<LayerGraph> build_frame_graph(bool greedy) {
+        auto result = std::make_unique<LayerGraph>(execution_, 8 * 1024 * 1024, 8192);
+        auto * ctx = result->prepared.build_context().ggml;
+        const auto input = [&](ggml_type type, int64_t width) {
+            auto * value = ggml_new_tensor_1d(ctx, type, width);
+            ggml_set_input(value);
+            return value;
+        };
+        result->hidden = input(GGML_TYPE_F32, config_.hidden_size);
+        result->codes = input(GGML_TYPE_I32, 1);
+        result->extra = input(GGML_TYPE_F32, config_.hidden_size);
+        result->positions = input(GGML_TYPE_I32, 1);
+        result->label_mask = input(GGML_TYPE_F32, 1);
+        result->attention_mask = input(GGML_TYPE_F16, capacity_);
+        if (!greedy) {
+            result->uniforms = input(GGML_TYPE_F32, 9);
+            result->sampling = input(GGML_TYPE_F32, 3);
+        }
+        auto * hidden = result->hidden;
+        auto * code = result->codes;
+        ggml_tensor * output = nullptr;
+        const auto scalar = [&](ggml_tensor * tensor, int64_t index) {
+            return ggml_view_1d(ctx, tensor, 1, index * sizeof(float));
+        };
+        for (size_t layer = 0; layer < layers_.size(); ++layer) {
+            hidden = build_layer(ctx, layer, 1, hidden, code, result->label_mask,
+                layer == 0 ? result->extra : nullptr, result->positions, result->attention_mask);
+            if (!layers_[layer].head) continue;
+            auto * logits = ggml_mul_mat(ctx, layers_[layer].head, hidden);
+            if (greedy) {
+                code = ggml_argmax(ctx, logits);
+            } else {
+                // Top-p uses the full distribution and excludes the crossing token,
+                // except that the highest-probability token is always retained.
+                // Sign/clamp keeps equality boundaries consistent across backends.
+                const auto n = config_.codebook_size;
+                auto * order = ggml_argsort(ctx, logits, GGML_SORT_ORDER_DESC);
+                auto * probs = ggml_soft_max(ctx, ggml_mul(ctx, logits, scalar(result->sampling, 0)));
+                probs = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, probs, 1, n), order), n);
+                auto * ranks = ggml_arange(ctx, 0, static_cast<float>(n), 1);
+                auto * first = ggml_clamp(ctx, ggml_scale_bias(ctx, ranks, -1, 1), 0, 1);
+                auto * keep = ggml_scale_bias(ctx, ggml_clamp(ctx, ggml_sgn(ctx, ggml_sub(ctx, ggml_cumsum(ctx, probs), scalar(result->sampling, 1))), 0, 1), -1, 1);
+                keep = ggml_clamp(ctx, ggml_add(ctx, keep, first), 0, 1);
+                keep = ggml_mul(ctx, keep, ggml_clamp(ctx, ggml_add(ctx, ggml_scale(ctx, ranks, -1), scalar(result->sampling, 2)), 0, 1));
+                auto * cdf = ggml_cumsum(ctx, ggml_mul(ctx, probs, keep));
+                auto * total = scalar(cdf, n - 1);
+                auto * threshold = ggml_mul(ctx, total, scalar(result->uniforms, layer - config_.shared_layers));
+                auto * rank = ggml_cast(ctx, ggml_sum(ctx, ggml_clamp(ctx, ggml_sgn(ctx, ggml_add(ctx, ggml_scale(ctx, cdf, -1), threshold)), 0, 1)), GGML_TYPE_I32);
+                code = ggml_cast(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, ggml_cast(ctx, order, GGML_TYPE_F32), 1, n), rank), GGML_TYPE_I32);
+            }
+            auto * value = ggml_cast(ctx, code, GGML_TYPE_F32);
+            output = output ? ggml_concat(ctx, output, value, 0) : value;
+        }
+        result->output = output;
+        ggml_set_output(output);
+        ggml_build_forward_expand(result->graph, output);
+        result->prepared.allocate();
+        return result;
+    }
+
     struct PrefillGraphs {
         int64_t steps;
         size_t bytes = 0;
-        std::unique_ptr<LayerGraph> graph;
+        std::unique_ptr<LayerGraph> graph{};
     };
 
     LayerGraph * prefill_graph(int64_t steps, std::unique_ptr<LayerGraph> & temporary) {
@@ -315,7 +452,7 @@ private:
             return prefill_graphs_.front().graph.get();
         }
         auto first = build_prefill_graph(steps);
-        const size_t estimate = ggml_gallocr_get_buffer_size(first->allocator, 0);
+        const size_t estimate = first->prepared.workspace_bytes();
         if (estimate > prefill_cache_budget_) {
             if (uncached_prefill_shapes_.size() >= 32) uncached_prefill_shapes_.erase(uncached_prefill_shapes_.begin());
             uncached_prefill_shapes_.insert(steps);
@@ -355,7 +492,8 @@ private:
         auto * mixed = ggml_mul_mat(ctx, w.eh, ggml_concat(ctx,
             gemma_norm(ctx, embedding, w.enorm, c.norm_eps),
             gemma_norm(ctx, hidden, w.hnorm, c.norm_eps), 0));
-        auto * qkv = ggml_mul_mat(ctx, w.qkv, gemma_norm(ctx, mixed, w.input_norm, c.norm_eps));
+        auto * normalized = gemma_norm(ctx, mixed, w.input_norm, c.norm_eps);
+        auto * qkv = w.qkv_lora.apply(ctx, normalized, ggml_mul_mat(ctx, w.qkv, normalized));
         const int64_t query_width = c.heads * c.head_dim;
         const int64_t kv_width = c.kv_heads * c.head_dim;
         auto * query = ggml_reshape_3d(ctx, columns(ctx, qkv, 0, query_width), c.head_dim, c.heads, steps);
@@ -375,19 +513,15 @@ private:
         ggml_flash_attn_ext_set_prec(attended, GGML_PREC_F32);
         attended = ggml_reshape_2d(ctx, attended, query_width, steps);
         attended = ggml_mul(ctx, attended, ggml_sigmoid(ctx, gate));
-        auto * x = ggml_add(ctx, mixed, ggml_mul_mat(ctx, w.output, attended));
+        auto * x = ggml_add(ctx, mixed, w.output_lora.apply(ctx, attended, ggml_mul_mat(ctx, w.output, attended)));
         auto * normed = gemma_norm(ctx, x, w.post_norm, c.norm_eps);
         auto * ff = ggml_mul(ctx, ggml_silu(ctx, ggml_mul_mat(ctx, w.gate, normed)), ggml_mul_mat(ctx, w.up, normed));
         return gemma_norm(ctx, ggml_add(ctx, x, ggml_mul_mat(ctx, w.down, ff)), w.final_norm, c.norm_eps);
     }
 
     std::unique_ptr<LayerGraph> build_prefill_graph(int64_t steps) {
-        auto result = std::make_unique<LayerGraph>();
-        result->backend = execution_.backend();
-        ggml_init_params params{8 * 1024 * 1024, nullptr, true};
-        result->context.reset(ggml_init(params));
-        auto * ctx = result->context.get();
-        result->graph = ggml_new_graph_custom(ctx, 8192, false);
+        auto result = std::make_unique<LayerGraph>(execution_, 8 * 1024 * 1024, 8192);
+        auto * ctx = result->prepared.build_context().ggml;
         const auto input = [&](ggml_type type, int64_t columns, int64_t rows) {
             auto * tensor = ggml_new_tensor_2d(ctx, type, columns, rows);
             ggml_set_input(tensor);
@@ -409,22 +543,15 @@ private:
         result->output = hidden;
         ggml_set_output(hidden);
         ggml_build_forward_expand(result->graph, hidden);
-        result->allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(execution_.backend()));
-        if (!result->allocator || !ggml_gallocr_alloc_graph(result->allocator, result->graph)) {
-            throw std::runtime_error("failed to allocate Drama 3 tower prefill graph");
-        }
+        result->prepared.allocate();
         return result;
     }
 
     std::unique_ptr<LayerGraph> build_graph(int64_t layer, int64_t steps) {
         const auto & c = config_;
         const auto & w = layers_[layer];
-        auto result = std::make_unique<LayerGraph>();
-        result->backend = execution_.backend();
-        ggml_init_params params{4 * 1024 * 1024, nullptr, true};
-        result->context.reset(ggml_init(params));
-        auto * ctx = result->context.get();
-        result->graph = ggml_new_graph_custom(ctx, 4096, false);
+        auto result = std::make_unique<LayerGraph>(execution_, 4 * 1024 * 1024, 4096);
+        auto * ctx = result->prepared.build_context().ggml;
         const auto input = [&](ggml_type type, int64_t columns, int64_t rows) {
             auto * tensor = ggml_new_tensor_2d(ctx, type, columns, rows);
             ggml_set_input(tensor);
@@ -448,10 +575,7 @@ private:
             ggml_set_output(result->logits);
             ggml_build_forward_expand(result->graph, result->logits);
         }
-        result->allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(execution_.backend()));
-        if (!result->allocator || !ggml_gallocr_alloc_graph(result->allocator, result->graph)) {
-            throw std::runtime_error("failed to allocate Drama 3 tower graph");
-        }
+        result->prepared.allocate();
         return result;
     }
 
@@ -460,9 +584,11 @@ private:
     std::vector<float> code_embeddings_;
     std::unique_ptr<core::BackendWeightStore> store_;
     std::vector<LayerWeights> layers_;
+    runtime::LoraRuntime lora_;
     std::unique_ptr<ggml_context, ContextDeleter> cache_context_;
     ggml_backend_buffer_t cache_buffer_ = nullptr;
     std::vector<std::unique_ptr<LayerGraph>> graphs_;
+    std::array<std::unique_ptr<LayerGraph>, 2> frame_graphs_;
     size_t prefill_cache_budget_;
     size_t prefill_cached_bytes_ = 0;
     std::list<PrefillGraphs> prefill_graphs_;
@@ -473,18 +599,30 @@ Drama3Tower::Drama3Tower(std::shared_ptr<const assets::TensorSource> weights,
                          Drama3TowerConfig config, core::ExecutionContext & execution, int64_t cache_steps, size_t prefill_cache_bytes)
     : impl_(std::make_unique<Impl>(std::move(weights), std::move(config), execution, cache_steps, prefill_cache_bytes)) {}
 Drama3Tower::~Drama3Tower() = default;
+void Drama3Tower::select_lora(const std::string & id) { impl_->select_lora(id); }
 void Drama3Tower::reset() { impl_->reset(); }
 void Drama3Tower::release_prefill_graphs() { impl_->release_prefill_graphs(); }
 void Drama3Tower::mix_backbone_embeddings(std::vector<float> & embeddings, const std::vector<Drama3Frame> & frames) const {
     impl_->mix_backbone_embeddings(embeddings, frames);
 }
 std::vector<float> Drama3Tower::shared_input(const std::vector<Drama3Frame> & frames) const { return impl_->shared_input(frames); }
-void Drama3Tower::prefill(const std::vector<float> & hidden, const std::vector<Drama3Frame> & frames) { impl_->prefill(hidden, frames); }
+void Drama3Tower::prefill(const std::vector<float> & hidden, const std::vector<Drama3Frame> & frames, int64_t prefix) {
+    impl_->prefill(hidden, frames, prefix);
+}
+size_t Drama3Tower::prefill_snapshot_bytes() const { return impl_->prefill_snapshot_bytes(); }
+std::vector<std::byte> Drama3Tower::capture_prefill() const { return impl_->capture_prefill(); }
+void Drama3Tower::restore_prefill(const std::vector<std::byte> & snapshot) { impl_->restore_prefill(snapshot); }
 Drama3TowerOutput Drama3Tower::run_layer(int64_t layer, const std::vector<float> & hidden,
                                         const std::vector<int32_t> & codes, const std::vector<float> & semantic_mask,
                                         const std::vector<float> & extra_input, int64_t position, int64_t steps) {
     return impl_->run_layer(layer, hidden, codes, semantic_mask, extra_input, position, steps);
 }
 const Drama3TowerConfig & Drama3Tower::config() const noexcept { return impl_->config_; }
+
+Drama3Frame Drama3Tower::run_frame(const std::vector<float> & hidden, const Drama3Frame & current,
+                                  int32_t semantic_code, int64_t position, float temperature,
+                                  int top_k, float top_p, const std::array<float, 9> & uniforms) {
+    return impl_->run_frame(hidden, current, semantic_code, position, temperature, top_k, top_p, uniforms);
+}
 
 }  // namespace engine::models::fish_drama3

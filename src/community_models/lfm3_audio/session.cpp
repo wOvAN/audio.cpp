@@ -1,0 +1,1027 @@
+#include "engine/community_models/lfm3_audio/session.h"
+#include "engine/framework/text/codepoints.h"
+
+#include "engine/community_models/lfm2_audio/tokenizer.h"
+#include "engine/community_models/lfm3_audio/generator.h"
+#include "engine/community_models/lfm3_audio/prompt.h"
+#include "engine/community_models/lfm3_audio/codec.h"
+#include "engine/community_models/lfm3_audio/depth.h"
+#include "engine/community_models/lfm3_audio/frontend.h"
+#include "engine/community_models/lfm3_audio/assets.h"
+#include "engine/community_models/lfm3_audio/weights.h"
+#include "engine/framework/assets/bundled_assets.h"
+#include "engine/framework/audio/chunking.h"
+#include "engine/framework/chat/reply.h"
+#include "engine/framework/debug/profiler.h"
+#include "engine/framework/debug/trace.h"
+#include "engine/framework/io/filesystem.h"
+#include "engine/framework/io/text.h"
+#include "engine/framework/runtime/errors.h"
+#include "engine/framework/runtime/options.h"
+#include "engine/framework/runtime/registry.h"
+#include "engine/framework/runtime/spec_backed_model.h"
+#include "engine/framework/text/chunking.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <exception>
+#include <filesystem>
+#include <initializer_list>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace engine::community_models::lfm3_audio {
+namespace {
+
+constexpr const char * kFamily = "lfm3_audio";
+constexpr const char * kModelName = "LFM3-Audio";
+constexpr int kSampleRate = 16000;
+// ASR: one pass beat 30 s chunks on a long probe clip (chunks lost words at every cut), so auto keeps up to 300 s
+// whole and splits longer input at VAD pauses; 300 s is 3750 audio tokens, leaving max_tokens room in 8192 steps.
+constexpr float kDefaultChunkSeconds = 300.0f;
+constexpr float kMinChunkSeconds = 1.0f;
+constexpr float kDefaultMaxPassSeconds = 300.0f;
+// TTS: 512 frames (41 s) per text chunk; 200 codepoints of text is about 13 s of English speech.
+constexpr int64_t kDefaultMaxFrames = 512;
+constexpr int64_t kDefaultTextChunkSize = 200;
+constexpr int64_t kDefaultStreamFramesPerEvent = 1;
+// S2S: text tokens and frames of the reply together; greedy audio tails can loop, so after the reply text ends
+// at most 375 frames (30 s) are sampled before the turn is closed with an end-of-audio frame.
+constexpr int64_t kDefaultReplySteps = 1024;
+constexpr int64_t kDefaultAudioTailFrames = 375;
+
+const engine::model_spec::ModelContract & require_contract(const std::shared_ptr<const engine::model_spec::ModelContract> & contract) {
+    if (contract == nullptr) {
+        throw std::runtime_error("LFM3-Audio session requires a model contract");
+    }
+
+    return *contract;
+}
+
+void warn(const std::string & message) {
+    std::cerr << "[warning][" << kFamily << "] " << message << "\n";
+}
+
+std::string seconds_text(double seconds) {
+    char out[32];
+    std::snprintf(out, sizeof(out), "%.1f", seconds);
+    return out;
+}
+
+std::string seconds_at(int64_t sample) {
+    return seconds_text(static_cast<double>(sample) / kSampleRate);
+}
+
+int64_t frame_count(const runtime::AudioBuffer & audio) {
+    return audio.sample_rate > 0 && audio.channels > 0 ? static_cast<int64_t>(audio.samples.size() / static_cast<size_t>(audio.channels)) : 0;
+}
+
+double parse_max_pass_seconds(const runtime::SessionOptions & options) {
+    const auto value = runtime::parse_finite_float_option(options.options, {"lfm3_audio.max_pass_duration_sec"}).value_or(kDefaultMaxPassSeconds);
+    if (value < kMinChunkSeconds) {
+        throw std::runtime_error("lfm3_audio.max_pass_duration_sec must be at least 1");
+    }
+
+    return value;
+}
+
+Lfm3WeightOptions parse_weight_options(const runtime::SessionOptions & options) {
+    Lfm3WeightOptions out;
+    if (const auto value = runtime::find_option(options.options, {"lfm3_audio.weight_type"})) {
+        if (*value == "native") {
+            out.type = Lfm3WeightType::Native;
+        } else if (*value == "f16") {
+            out.type = Lfm3WeightType::F16;
+        } else if (*value == "f32") {
+            out.type = Lfm3WeightType::F32;
+        } else {
+            throw std::runtime_error("lfm3_audio.weight_type must be native, f16 or f32, not " + *value);
+        }
+    }
+
+    const auto repack = runtime::find_option(options.options, {"lfm3_audio.cpu_repack"});
+    out.cpu_repack = !repack.has_value() || runtime::parse_bool_option(*repack, "lfm3_audio.cpu_repack");
+    return out;
+}
+
+// Checked in samples before the audio reaches the encoder, whose graph grows with it.
+void require_one_pass(int64_t frames, int sample_rate, double limit, const std::string & what, const std::string & remedy) {
+    if (frames > std::llround(limit * sample_rate)) {
+        const auto tenths = (frames * 10 + sample_rate - 1) / sample_rate;
+        throw runtime::CapacityError("LFM3-Audio encodes at most " + seconds_text(limit) +
+                                     " s of audio in one pass (lfm3_audio.max_pass_duration_sec), and " + what + " " +
+                                     seconds_text(static_cast<double>(tenths) / 10) + " s; " + remedy);
+    }
+}
+
+runtime::SessionOptions validate_session_setup(const runtime::TaskSpec & task, runtime::SessionOptions options,
+                                               const engine::model_spec::ModelContract & contract, runtime::VoiceTaskKind kind) {
+    if (task.task != kind) {
+        throw std::runtime_error("LFM3-Audio session created for the wrong task");
+    }
+
+    // ASR takes whole files: the transcript only starts once the audio is all in the prompt.
+    if (task.mode != runtime::RunMode::Offline && !(kind != runtime::VoiceTaskKind::Asr && task.mode == runtime::RunMode::Streaming)) {
+        throw std::runtime_error(kind == runtime::VoiceTaskKind::Tts   ? "LFM3-Audio TTS runs offline or streaming"
+                                 : kind == runtime::VoiceTaskKind::Asr ? "LFM3-Audio ASR runs offline only"
+                                                                       : "LFM3-Audio s2s runs offline or streaming");
+    }
+
+    runtime::validate_spec_backed_session_options(options, contract, kFamily, kModelName);
+    return options;
+}
+
+// The spec lists one set of request options for all tasks; each session turns away the others' options.
+void reject_options(const runtime::TaskRequest & request, std::initializer_list<const char *> names, const char * task) {
+    for (const char * name : names) {
+        if (request.options.count(name) != 0) {
+            throw runtime::InvalidRequestError(std::string("LFM3-Audio ") + task + " does not take request option " + name);
+        }
+    }
+}
+
+void reject_history(const runtime::TaskRequest & request, const char * task) {
+    for (const auto & artifact : request.input_artifacts) {
+        if (artifact.id.rfind("lfm3_audio.", 0) == 0) {
+            throw runtime::InvalidRequestError(std::string("LFM3-Audio ") + task + " takes no conversation history, so no " + artifact.id + " artifact");
+        }
+    }
+}
+
+bool parse_request_bool(const runtime::TaskRequest & request, const char * name) {
+    const auto value = runtime::find_option(request.options, {name});
+    if (!value.has_value()) {
+        return false;
+    }
+
+    try {
+        return runtime::parse_bool_option(*value, name);
+    } catch (const std::runtime_error & error) {
+        throw runtime::InvalidRequestError(error.what());
+    }
+}
+
+Lfm3AudioSampling parse_audio_sampling(const runtime::TaskRequest & request, const Lfm3SpeechSampling & defaults) {
+    Lfm3AudioSampling out;
+    out.penalty_window = defaults.repetition_window;
+    out.temperature = runtime::parse_finite_float_option(request.options, {"temperature"}).value_or(defaults.temperature);
+    out.top_k = runtime::parse_i64_option(request.options, {"top_k"}).value_or(defaults.top_k);
+    out.repetition_penalty = runtime::parse_finite_float_option(request.options, {"repetition_penalty"}).value_or(defaults.repetition_penalty);
+    if (*out.temperature < 0.0f || out.top_k < 0 || out.repetition_penalty <= 0.0f) {
+        throw runtime::InvalidRequestError("LFM3-Audio temperature and top_k must not be negative, and repetition_penalty must be positive");
+    }
+
+    return out;
+}
+
+Lfm3TextSampling parse_text_sampling(const runtime::TaskRequest & request) {
+    Lfm3TextSampling out;
+    out.temperature = runtime::parse_finite_float_option(request.options, {"text_temperature"}).value_or(*out.temperature);
+    out.top_k = runtime::parse_i64_option(request.options, {"text_top_k"}).value_or(out.top_k);
+    if (*out.temperature < 0.0f || out.top_k < 0) {
+        throw runtime::InvalidRequestError("LFM3-Audio text_temperature and text_top_k must not be negative");
+    }
+
+    return out;
+}
+
+uint64_t parse_seed(const runtime::TaskRequest & request) {
+    return runtime::parse_u64_option(request.options, {"seed"}).value_or(runtime::random_u64_seed());
+}
+
+// Chinese and Japanese put no spaces between words: CJK ideographs, kana, CJK punctuation and full-width forms.
+bool is_unspaced(char32_t value) {
+    return (value >= 0x2E80 && value <= 0x9FFF) || text::cjk_compatibility_ideographs_block.contains(value) || text::halfwidth_and_fullwidth_forms_block.contains(value) ||
+           (value >= 0x20000 && value <= 0x3FFFF);
+}
+
+std::vector<runtime::TimeSpan> plan_fixed_chunks(int64_t samples, int64_t chunk_samples) {
+    std::vector<runtime::TimeSpan> spans;
+    for (const auto & chunk : audio::plan_audio_chunks(samples, {chunk_samples, chunk_samples})) {
+        spans.push_back({chunk.output_start_sample, chunk.output_start_sample + chunk.valid_samples});
+    }
+
+    // A tail under a second and the chunk before it split their audio evenly; joined, they would pass chunk_samples.
+    const auto min_samples = static_cast<int64_t>(kMinChunkSeconds * kSampleRate);
+    if (spans.size() > 1 && spans.back().end_sample - spans.back().start_sample < min_samples) {
+        auto & before = spans[spans.size() - 2];
+        before.end_sample = (before.start_sample + samples) / 2;
+        spans.back().start_sample = before.end_sample;
+    }
+
+    return spans;
+}
+
+bool is_end_of_audio_frame(const std::vector<int32_t> & codes, int32_t end_of_audio) {
+    return std::find(codes.begin(), codes.end(), end_of_audio) != codes.end();
+}
+
+struct PulledSteps {
+    std::vector<int32_t> tokens;
+    std::vector<std::vector<int32_t>> frames;  // EOS frames left out: they carry no speech
+    bool done = false;                         // the generator has no more steps
+};
+
+// The generator's steps until it has given `max_frames` speech frames, or until its end.
+PulledSteps pull_steps(Lfm3Generator & generator, int32_t end_of_audio, size_t max_frames = std::numeric_limits<size_t>::max(),
+                       bool emit_text = false) {
+    PulledSteps out;
+    while (out.frames.size() < max_frames) {
+        auto step = generator.next();
+        if (!step.has_value()) {
+            out.done = true;
+            break;
+        }
+        if (step->codes.empty()) {
+            out.tokens.push_back(step->token);
+            if (emit_text && out.frames.empty()) break;
+        } else if (!is_end_of_audio_frame(step->codes, end_of_audio)) {
+            out.frames.push_back(std::move(step->codes));
+        }
+    }
+    return out;
+}
+
+struct Model {
+    Model(std::shared_ptr<const Lfm3AudioAssets> assets_in, const runtime::SessionOptions & session, core::ExecutionContext & execution_in,
+          bool audio_in, bool audio_out)
+        : assets(std::move(assets_in)),
+          execution(execution_in),
+          weights(parse_weight_options(session)),
+          max_pass_seconds(parse_max_pass_seconds(session)),
+          tokenizer(*assets),
+          backbone(load_lfm3_backbone_weights(*assets, execution, weights), assets->backbone, assets->depth.codebooks, assets->depth.audio_vocab_size, execution, weights) {
+        if (audio_in) {
+            frontend = std::make_unique<Lfm3AudioFrontend>(load_lfm3_encoder_weights(*assets, execution, weights), assets->encoder, execution, weights);
+        }
+        if (audio_out) {
+            depth = std::make_unique<Lfm3DepthDecoderRuntime>(load_lfm3_depth_weights(*assets, execution, weights), assets->depth, execution, weights);
+            codec = std::make_unique<Lfm3CodecDecoder>(load_lfm3_codec_weights(*assets, execution, weights), assets->codec, execution, weights);
+        }
+        assets->release_storage();
+    }
+
+    std::unique_ptr<Lfm3Generator> generate(Lfm3Prompt prompt, const Lfm3AudioEmbeddings & audio, Lfm3GenerationOptions options) {
+        return std::make_unique<Lfm3Generator>(backbone, depth.get(), tokenizer, assets->generation, assets->depth, std::move(prompt), audio,
+                                               std::move(options));
+    }
+
+    [[nodiscard]] Lfm3ReplyCheckpoint reply_checkpoint() const {
+        return {assets->depth.codebooks, assets->depth.audio_vocab_size, assets->backbone.vocab_size};
+    }
+
+    [[nodiscard]] int32_t end_of_audio() const { return assets->depth.end_of_audio(); }
+    [[nodiscard]] int sample_rate() const { return assets->codec.sample_rate; }
+
+    std::shared_ptr<const Lfm3AudioAssets> assets;
+    core::ExecutionContext & execution;
+    Lfm3WeightOptions weights;
+    double max_pass_seconds;
+    Lfm3Tokenizer tokenizer;
+    Lfm3BackboneRuntime backbone;
+    std::unique_ptr<Lfm3AudioFrontend> frontend;
+    std::unique_ptr<Lfm3DepthDecoderRuntime> depth;
+    std::unique_ptr<Lfm3CodecDecoder> codec;
+};
+
+// A turn cut off at max_tokens is kept with a warning, as upstream keeps what it generated. Returns whether it was cut.
+bool check_speech_end(const Lfm3Generator & generator, size_t frames, int64_t max_steps, const std::string & what) {
+    if (frames == 0) {
+        throw std::runtime_error(generator.ended() ? "LFM3-Audio produced no speech for " + what
+                                                   : "LFM3-Audio reached max_tokens before any speech for " + what + "; raise max_tokens");
+    }
+
+    if (generator.ended()) {
+        return false;
+    }
+
+    warn(what + " reached max_tokens=" + std::to_string(max_steps) + " and is cut off there; raise max_tokens for the rest");
+    return true;
+}
+
+std::shared_ptr<const Lfm3AudioAssets> require_assets(std::shared_ptr<const Lfm3AudioAssets> assets) {
+    if (assets == nullptr) {
+        throw std::runtime_error("LFM3-Audio session requires assets");
+    }
+    return assets;
+}
+
+std::unique_ptr<runtime::IVoiceTaskSession> create_lfm3_audio_session(const runtime::TaskSpec & task, const runtime::SessionOptions & options,
+                                                                      std::shared_ptr<const Lfm3AudioAssets> assets,
+                                                                      std::shared_ptr<const engine::model_spec::ModelContract> contract) {
+    if (task.task == runtime::VoiceTaskKind::Tts) {
+        return std::make_unique<Lfm3TtsSession>(task, options, std::move(assets), std::move(contract));
+    }
+
+    if (task.task == runtime::VoiceTaskKind::SpeechToSpeech) {
+        return std::make_unique<Lfm3ChatSession>(task, options, std::move(assets), std::move(contract));
+    }
+
+    if (task.task != runtime::VoiceTaskKind::Asr) {
+        throw std::runtime_error("LFM3-Audio supports the asr, tts and s2s tasks");
+    }
+
+    return std::make_unique<Lfm3AsrSession>(task, options, std::move(assets), std::move(contract));
+}
+
+}  // namespace
+
+int64_t lfm3_asr_default_max_tokens(double seconds, bool chat, bool thinking) {
+    if (chat) {
+        return thinking ? 2048 : 512;
+    }
+    return std::max<int64_t>(512, static_cast<int64_t>(std::ceil(8.0 * std::max(0.0, seconds))));
+}
+
+std::optional<std::vector<int32_t>> lfm3_thinking_answer(const std::vector<int32_t> & tokens, int32_t think_end) {
+    const auto close = std::find(tokens.begin(), tokens.end(), think_end);
+    if (close == tokens.end()) {
+        return std::nullopt;
+    }
+    return std::vector<int32_t>(close + 1, tokens.end());
+}
+
+void append_lfm3_chunk_text(std::string & text, std::string chunk) {
+    chunk = io::trim_ascii_whitespace(std::move(chunk));
+    if (chunk.empty()) {
+        return;
+    }
+
+    if (!text.empty()) {
+        const auto before = text::last_codepoint(text);
+        const auto after = text::first_codepoint(chunk);
+        if ((after >= 0x80 || text::is_ascii_alnum(after)) && !is_unspaced(before) && !is_unspaced(after)) {
+            text.push_back(' ');
+        }
+    }
+
+    text += chunk;
+}
+
+struct Lfm3AsrSession::Impl {
+    struct RequestOptions {
+        std::string system_prompt;
+        std::string language;  // empty for auto
+        bool chat = false;
+        bool thinking = false;
+        std::optional<int64_t> max_tokens;
+        Lfm3TextSampling text;
+        uint64_t seed = 0;
+    };
+
+    runtime::TaskSpec task;
+    std::shared_ptr<const engine::model_spec::ModelContract> contract;
+    Model model;
+    std::filesystem::path vad_model_path;
+    std::unique_ptr<runtime::ILoadedVoiceModel> vad_model;
+    std::unique_ptr<runtime::IOfflineVoiceTaskSession> vad;
+    bool reached_max_tokens = false;
+
+    RequestOptions parse(const runtime::TaskRequest & request) const {
+        runtime::validate_spec_backed_request_options(request.options, require_contract(contract), kModelName);
+        reject_options(request,
+                       {"temperature", "top_k", "repetition_penalty", "text_chunk_mode", "text_chunk_size", "stream_frames_per_event",
+                        "return_codes", "max_audio_tail_frames"},
+                       "ASR");
+        reject_history(request, "ASR");
+
+        RequestOptions out;
+        out.chat = parse_request_bool(request, "chat");
+        out.thinking = parse_request_bool(request, "enable_thinking");
+        if (out.thinking && !out.chat) {
+            throw runtime::InvalidRequestError("LFM3-Audio enable_thinking needs chat=true");
+        }
+
+        const auto language = runtime::find_option(request.options, {"language"}).value_or("auto");
+        // The ASR system prompt is required: without one the model answers instead of transcribing.
+        out.system_prompt = lfm3_asr_system_prompt(language);
+        // The chat prompt has no system turn to name a language in, so a chat answer reports none.
+        out.language = language == "auto" || out.chat ? "" : language;
+        // An empty value (the CLI or a cleared form field) keeps the default, like the TTS and S2S paths.
+        if (runtime::find_option(request.options, {"max_tokens"})) {
+            out.max_tokens = runtime::parse_positive_i64_option(request.options, {"max_tokens"}, 1);
+        }
+        out.text = parse_text_sampling(request);
+        out.seed = parse_seed(request);
+        return out;
+    }
+
+    std::vector<runtime::TimeSpan> plan_chunks(const runtime::TaskRequest & request, const std::vector<float> & samples, bool chat) {
+        const auto total = static_cast<int64_t>(samples.size());
+        const auto mode = audio::parse_audio_chunk_mode(request.options);
+        const auto requested = audio::parse_audio_chunk_seconds_override(request.options);
+        const double seconds = requested ? *requested : std::min<double>(kDefaultChunkSeconds, model.max_pass_seconds);
+        if (!std::isfinite(seconds) || seconds < kMinChunkSeconds) {
+            throw runtime::InvalidRequestError("LFM3-Audio audio_chunk_duration_sec must be at least 1");
+        }
+
+        // A chat answers the whole input at once.
+        if (mode == audio::AudioChunkMode::None || chat) {
+            require_one_pass(total, kSampleRate, model.max_pass_seconds, "the input is",
+                             chat ? "send a shorter question, or raise the limit" : "use audio_chunk_mode=auto, or raise the limit");
+            return {{0, total}};
+        }
+
+        if (mode != audio::AudioChunkMode::Auto && mode != audio::AudioChunkMode::Fixed && mode != audio::AudioChunkMode::Vad) {
+            throw runtime::InvalidRequestError("LFM3-Audio supports audio_chunk_mode=auto, fixed, vad, or none");
+        }
+
+        const auto chunk_samples = static_cast<int64_t>(std::llround(seconds * kSampleRate));
+        require_one_pass(std::min(total, chunk_samples), kSampleRate, model.max_pass_seconds, "audio_chunk_duration_sec allows chunks of up to",
+                         "lower audio_chunk_duration_sec, or raise the limit");
+        if (mode == audio::AudioChunkMode::Auto && total <= chunk_samples) {
+            return {{0, total}};
+        }
+
+        if (mode == audio::AudioChunkMode::Fixed || (mode == audio::AudioChunkMode::Auto && !io::is_existing_directory(vad_model_path))) {
+            return plan_fixed_chunks(total, chunk_samples);
+        }
+
+        const audio::VadAudioChunkOptions options{chunk_samples, kSampleRate / 2, kSampleRate / 4};
+        return audio::plan_vad_audio_chunks(runtime::AudioBuffer{kSampleRate, 1, samples}, vad_session(), options);
+    }
+
+    runtime::IOfflineVoiceTaskSession & vad_session() {
+        if (vad == nullptr) {
+            runtime::ModelLoadRequest load_request;
+            // The default model is looked up beside the library only here, when the VAD is loaded, so
+            // the auto policy above keeps falling back to fixed chunks when the working directory lacks it.
+            const auto bundled = std::filesystem::path("assets") / "framework" / "models" / "silero_vad";
+            load_request.model_path =
+                vad_model_path == bundled ? engine::assets::resolve_bundled_asset(vad_model_path) : vad_model_path;
+            vad_model = runtime::load_vad_model(load_request);
+            auto session = vad_model->create_task_session({runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline},
+                                                          runtime::SessionOptions{model.execution.config(), {}});
+            auto * offline = dynamic_cast<runtime::IOfflineVoiceTaskSession *>(session.get());
+            if (offline == nullptr) {
+                throw std::runtime_error("LFM3-Audio VAD session does not support offline execution");
+            }
+
+            session.release();
+            vad.reset(offline);
+        }
+
+        return *vad;
+    }
+
+    std::string transcribe(const std::vector<float> & samples, const runtime::TimeSpan & span, const RequestOptions & options) {
+        const std::vector<float> chunk(samples.begin() + span.start_sample, samples.begin() + span.end_sample);
+        const auto audio = model.frontend->encode_audio(chunk);
+        auto prompt = options.chat ? make_lfm3_chat_prompt(model.tokenizer, audio.tokens, options.thinking)
+                                   : make_lfm3_asr_prompt(model.tokenizer, options.system_prompt, audio.tokens);
+
+        const auto & ids = model.tokenizer.ids();
+        const double seconds = static_cast<double>(chunk.size()) / kSampleRate;
+        Lfm3GenerationOptions generation;
+        // The default stops at the context's end: a 418 s pass (5244 prompt steps) would otherwise ask for 3345 more.
+        const auto room = std::max<int64_t>(1, kLfm3MaxConversationSteps - static_cast<int64_t>(prompt.ids.size()));
+        generation.max_steps = options.max_tokens.value_or(std::min(lfm3_asr_default_max_tokens(seconds, options.chat, options.thinking), room));
+        generation.text = options.text;
+        generation.seed = options.seed;
+        // Text only: the mode markers would open audio this session cannot make.
+        generation.suppress = {ids.mixed_start, ids.audio_start};
+        const auto generator = model.generate(std::move(prompt), audio, generation);
+        std::vector<int32_t> tokens;
+        while (const auto step = generator->next()) {
+            tokens.push_back(step->token);
+        }
+
+        const std::string where = seconds_at(span.start_sample) + "-" + seconds_at(span.end_sample) + " s";
+        if (!generator->ended()) {
+            reached_max_tokens = true;
+            warn("the " + std::string(options.chat ? "answer to " : "transcript of ") + where + " reached max_tokens=" +
+                 std::to_string(generation.max_steps) + " and is cut off there; raise max_tokens for the rest");
+        }
+        debug::trace_log_scalar("lfm3_audio.session.audio_tokens", audio.tokens);
+        debug::trace_log_scalar("lfm3_audio.session.generated_tokens", static_cast<int64_t>(tokens.size()));
+
+        // Thinking writes its reasoning first and the answer after </think>.
+        if (options.thinking) {
+            auto answer = lfm3_thinking_answer(tokens, ids.think_end);
+            if (!answer) {
+                warn(generator->ended()
+                         ? "the answer to " + where + " ended inside <think> without closing </think>, so it is empty"
+                         : "the answer to " + where + " thought until max_tokens=" + std::to_string(generation.max_steps) +
+                               " without closing </think>, so it is empty; raise max_tokens");
+                return {};
+            }
+            tokens = std::move(*answer);
+        }
+
+        // Whole characters only (byte-level tokens); the trim also drops a chat answer's leading newlines.
+        auto bytes = model.tokenizer.decode(tokens);
+        return io::trim_ascii_whitespace(lfm2_audio::lfm2_take_text(bytes));
+    }
+};
+
+Lfm3AsrSession::Lfm3AsrSession(runtime::TaskSpec task, runtime::SessionOptions options, std::shared_ptr<const Lfm3AudioAssets> assets,
+                               std::shared_ptr<const engine::model_spec::ModelContract> contract)
+    : RuntimeSessionBase(validate_session_setup(task, std::move(options), require_contract(contract), runtime::VoiceTaskKind::Asr)) {
+    const auto & session = RuntimeSessionBase::options();
+    impl_.reset(new Impl{task, std::move(contract), Model(require_assets(std::move(assets)), session, execution_context(), true, false),
+                         runtime::find_option(session.options, {"lfm3_audio.vad_model_path"})
+                             .value_or((std::filesystem::path("assets") / "framework" / "models" / "silero_vad").string()),
+                         nullptr, nullptr, false});
+}
+
+Lfm3AsrSession::~Lfm3AsrSession() = default;
+
+std::string Lfm3AsrSession::family() const {
+    return kFamily;
+}
+
+runtime::VoiceTaskKind Lfm3AsrSession::task_kind() const {
+    return runtime::VoiceTaskKind::Asr;
+}
+
+runtime::RunMode Lfm3AsrSession::run_mode() const {
+    return impl_->task.mode;
+}
+
+void Lfm3AsrSession::prepare(const runtime::SessionPreparationRequest &) {
+    mark_prepared();
+}
+
+runtime::TaskResult Lfm3AsrSession::run(const runtime::TaskRequest & request) {
+    require_prepared("LFM3-Audio run()");
+    auto & m = *impl_;
+    m.reached_max_tokens = false;
+    if (!request.audio_input.has_value()) {
+        throw runtime::InvalidRequestError("LFM3-Audio ASR requires audio_input");
+    }
+
+    const auto wall_start = std::chrono::steady_clock::now();
+    const auto options = m.parse(request);
+    const auto samples = lfm3_audio_mono_16k(*request.audio_input);
+
+    std::string text;
+    for (const auto & span : m.plan_chunks(request, samples, options.chat)) {
+        append_lfm3_chunk_text(text, m.transcribe(samples, span, options));
+    }
+
+    runtime::TaskResult result;
+    result.text_output = runtime::Transcript{text, options.language};
+    debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
+    return result;
+}
+
+bool Lfm3AsrSession::reached_max_tokens() const {
+    return impl_->reached_max_tokens;
+}
+
+struct Lfm3TtsSession::Impl {
+    struct RequestOptions {
+        std::string system_prompt;
+        Lfm3GenerationOptions generation;
+        int64_t stream_frames_per_event = 0;
+        std::vector<std::string> texts;  // the text chunks, one turn each
+    };
+
+    struct Stream {
+        RequestOptions options;
+        size_t next_turn = 0;
+        std::unique_ptr<Lfm3Generator> generator;
+        size_t turn_frames = 0;
+        runtime::AudioBuffer audio;  // everything emitted
+    };
+
+    runtime::TaskSpec task;
+    std::shared_ptr<const engine::model_spec::ModelContract> contract;
+    Model model;
+    std::unique_ptr<Stream> stream;
+    bool reached_max_tokens = false;
+
+    RequestOptions parse(const runtime::TaskRequest & request) const {
+        if (!request.text_input.has_value() || io::trim_ascii_whitespace(request.text_input->text).empty()) {
+            throw runtime::InvalidRequestError("LFM3-Audio TTS requires text_input");
+        }
+
+        reject_options(request,
+                       {"audio_chunk_mode", "audio_chunk_duration_sec", "audio_chunk_seconds", "text_temperature", "text_top_k", "return_codes",
+                        "chat", "enable_thinking", "max_audio_tail_frames"},
+                       "TTS");
+        runtime::validate_spec_backed_request_options(request.options, require_contract(contract), kModelName);
+        reject_history(request, "TTS");
+
+        std::string language = request.text_input->language;
+        if (const auto option = runtime::find_option(request.options, {"language"})) {
+            language = *option;
+        }
+
+        std::string voice_id;
+        if (request.voice.has_value() && request.voice->speaker.has_value()) {
+            if (request.voice->speaker->audio.has_value()) {
+                throw runtime::InvalidRequestError("LFM3-Audio speaks with its built-in voices and does not clone reference audio");
+            }
+            voice_id = request.voice->speaker->cached_voice_id.value_or("");
+        }
+
+        const auto & voice = lfm3_tts_voice(voice_id, language);
+        RequestOptions out;
+        out.system_prompt = lfm3_tts_system_prompt(voice);
+        out.generation.max_steps = runtime::parse_positive_i64_option(request.options, {"max_tokens"}, kDefaultMaxFrames);
+        out.generation.audio = parse_audio_sampling(request, model.assets->generation.speech);
+        out.generation.seed = parse_seed(request);
+        // The turn ends at its end-of-audio frame; the <|im_end|> after it is not worth a step.
+        out.generation.stop_after_audio_eos = true;
+        out.stream_frames_per_event = runtime::parse_positive_i64_option(request.options, {"stream_frames_per_event"}, kDefaultStreamFramesPerEvent);
+
+        const auto chunk_size = text::parse_text_chunk_size_override(request.options).value_or(kDefaultTextChunkSize);
+        const bool cjk = voice.language_name == "Japanese" || voice.language_name == "Chinese";
+        const auto chunk_mode = text::parse_text_chunk_mode_override(request.options).value_or(cjk ? text::TextChunkMode::Japanese : text::TextChunkMode::Default);
+        for (const auto & chunk : runtime::chunk_text_request(request, chunk_size, chunk_mode)) {
+            out.texts.push_back(chunk.text_input->text);
+            // Turn away a placeholder in any chunk now, not after the earlier chunks' audio.
+            (void)make_lfm3_tts_prompt(model.tokenizer, out.system_prompt, out.texts.back());
+        }
+
+        return out;
+    }
+
+    // Turn i samples with seed + i, so each chunk is reproducible alone and streaming matches offline.
+    std::unique_ptr<Lfm3Generator> start_turn(const RequestOptions & options, size_t turn) {
+        auto generation = options.generation;
+        generation.seed += turn;
+        return model.generate(make_lfm3_tts_prompt(model.tokenizer, options.system_prompt, options.texts.at(turn)), {}, std::move(generation));
+    }
+
+    std::string turn_name(const RequestOptions & options, size_t turn) const {
+        return options.texts.size() > 1 ? "the speech of text chunk " + std::to_string(turn + 1) + " of " + std::to_string(options.texts.size())
+                                        : "the speech";
+    }
+
+    std::vector<float> speak(const RequestOptions & options, size_t turn) {
+        const auto generator = start_turn(options, turn);
+        const auto frames = pull_steps(*generator, model.end_of_audio()).frames;
+        reached_max_tokens = check_speech_end(*generator, frames.size(), options.generation.max_steps, turn_name(options, turn)) || reached_max_tokens;
+        debug::trace_log_scalar("lfm3_audio.session.audio_frames", static_cast<int64_t>(frames.size()));
+        return model.codec->decode(frames);
+    }
+};
+
+Lfm3TtsSession::Lfm3TtsSession(runtime::TaskSpec task, runtime::SessionOptions options, std::shared_ptr<const Lfm3AudioAssets> assets,
+                               std::shared_ptr<const engine::model_spec::ModelContract> contract)
+    : RuntimeSessionBase(validate_session_setup(task, std::move(options), require_contract(contract), runtime::VoiceTaskKind::Tts)) {
+    impl_.reset(new Impl{task, std::move(contract),
+                         Model(require_assets(std::move(assets)), RuntimeSessionBase::options(), execution_context(), false, true), nullptr, false});
+}
+
+Lfm3TtsSession::~Lfm3TtsSession() = default;
+
+std::string Lfm3TtsSession::family() const {
+    return kFamily;
+}
+
+runtime::VoiceTaskKind Lfm3TtsSession::task_kind() const {
+    return runtime::VoiceTaskKind::Tts;
+}
+
+runtime::RunMode Lfm3TtsSession::run_mode() const {
+    return impl_->task.mode;
+}
+
+void Lfm3TtsSession::prepare(const runtime::SessionPreparationRequest &) {
+    mark_prepared();
+}
+
+runtime::TaskResult Lfm3TtsSession::run(const runtime::TaskRequest & request) {
+    require_prepared("LFM3-Audio run()");
+    auto & m = *impl_;
+    m.reached_max_tokens = false;
+    const auto wall_start = std::chrono::steady_clock::now();
+    const auto options = m.parse(request);
+
+    runtime::AudioBuffer audio{m.model.sample_rate(), 1, {}};
+    for (size_t turn = 0; turn < options.texts.size(); ++turn) {
+        runtime::append_audio_buffer(audio, runtime::AudioBuffer{m.model.sample_rate(), 1, m.speak(options, turn)});
+    }
+
+    runtime::TaskResult result;
+    result.audio_output = std::move(audio);
+    debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
+    return result;
+}
+
+runtime::StreamingPolicy Lfm3TtsSession::streaming_policy() const {
+    runtime::StreamingPolicy policy;
+    policy.input = runtime::StreamingInputKind::None;
+    policy.output = runtime::StreamingOutputKind::PullEvents;
+    return policy;
+}
+
+void Lfm3TtsSession::start_stream(const runtime::TaskRequest & request) {
+    require_prepared("LFM3-Audio start_stream()");
+    auto & m = *impl_;
+    m.reached_max_tokens = false;
+    if (m.task.mode != runtime::RunMode::Streaming) {
+        throw std::runtime_error("LFM3-Audio start_stream() needs a streaming session");
+    }
+
+    reset();
+    auto stream = std::make_unique<Impl::Stream>();
+    stream->options = m.parse(request);
+    m.stream = std::move(stream);
+}
+
+// The codec is causal and the ISTFT only waits for the windows that overlap a sample, so each event's samples
+// are final: the events add up to what run() returns for the same seed.
+std::optional<runtime::StreamEvent> Lfm3TtsSession::next_stream_event() {
+    auto & m = *impl_;
+    if (m.stream == nullptr) {
+        throw std::runtime_error("LFM3-Audio streaming has not been started");
+    }
+
+    auto & st = *m.stream;
+    auto & codec = *m.model.codec;
+    std::vector<float> samples;
+    while (samples.empty()) {
+        if (st.generator == nullptr) {
+            if (st.next_turn == st.options.texts.size()) {
+                return std::nullopt;
+            }
+
+            st.generator = m.start_turn(st.options, st.next_turn++);
+            st.turn_frames = 0;
+            codec.start_stream();
+        }
+
+        const auto pulled = pull_steps(*st.generator, m.model.end_of_audio(), static_cast<size_t>(st.options.stream_frames_per_event));
+        st.turn_frames += pulled.frames.size();
+        samples = codec.push(pulled.frames);
+        if (pulled.done) {
+            const size_t turn = st.next_turn - 1;
+            m.reached_max_tokens =
+                check_speech_end(*st.generator, st.turn_frames, st.options.generation.max_steps, m.turn_name(st.options, turn)) || m.reached_max_tokens;
+            const auto rest = codec.finish();
+            samples.insert(samples.end(), rest.begin(), rest.end());
+            st.generator.reset();
+        }
+    }
+
+    runtime::AudioBuffer chunk{m.model.sample_rate(), 1, std::move(samples)};
+    runtime::append_audio_buffer(st.audio, chunk);
+    runtime::StreamEvent event;
+    event.audio_output = std::move(chunk);
+    return event;
+}
+
+void Lfm3TtsSession::set_stream_event_sink(runtime::StreamEventCallback) {
+    // PullEvents drivers forward what next_stream_event returns; pushing here too would deliver every event twice.
+}
+
+runtime::TaskResult Lfm3TtsSession::finish_stream() {
+    auto & m = *impl_;
+    if (m.stream == nullptr) {
+        throw std::runtime_error("LFM3-Audio streaming has not been started");
+    }
+
+    runtime::TaskResult result;
+    result.audio_output = std::move(m.stream->audio);
+    reset();
+    return result;
+}
+
+void Lfm3TtsSession::reset() {
+    impl_->stream.reset();
+}
+
+runtime::StreamEvent Lfm3TtsSession::process_audio_chunk(const runtime::AudioChunk &) {
+    throw std::runtime_error("LFM3-Audio TTS does not take streamed audio input");
+}
+
+runtime::TaskResult Lfm3TtsSession::finalize() {
+    return {};
+}
+
+bool Lfm3TtsSession::reached_max_tokens() const {
+    return impl_->reached_max_tokens;
+}
+
+struct Lfm3ChatSession::Impl {
+    struct RequestOptions {
+        std::string system_prompt;
+        Lfm3GenerationOptions generation;
+        int64_t stream_frames_per_event = 0;
+        bool return_codes = false;
+    };
+
+    runtime::TaskSpec task;
+    std::shared_ptr<const engine::model_spec::ModelContract> contract;
+    Model model;
+
+    RequestOptions parse(const runtime::TaskRequest & request) const {
+        reject_options(request,
+                       {"audio_chunk_mode", "audio_chunk_duration_sec", "audio_chunk_seconds", "text_chunk_mode", "text_chunk_size", "chat",
+                        "enable_thinking"},
+                       "s2s");
+        runtime::validate_spec_backed_request_options(request.options, require_contract(contract), kModelName);
+        if (const auto language = runtime::find_option(request.options, {"language"}); language.has_value() && *language != "auto") {
+            throw runtime::InvalidRequestError("LFM3-Audio s2s replies in the language of the conversation and takes no language");
+        }
+        if (request.voice.has_value() && request.voice->speaker.has_value()) {
+            throw runtime::InvalidRequestError("LFM3-Audio s2s replies in the checkpoint's voice and takes no voice");
+        }
+
+        RequestOptions out;
+        out.system_prompt = kLfm3S2sSystemPrompt;
+        if (request.text_input.has_value() && !io::trim_ascii_whitespace(request.text_input->text).empty()) {
+            out.system_prompt = request.text_input->text;
+            // Here, so that a stream turns it away before its audio comes; the prompt builder checks again.
+            require_lfm3_no_audio_placeholders(model.tokenizer.encode(out.system_prompt), model.tokenizer.ids());
+        }
+
+        auto & generation = out.generation;
+        generation.max_steps = runtime::parse_positive_i64_option(request.options, {"max_tokens"}, kDefaultReplySteps);
+        generation.audio = parse_audio_sampling(request, model.assets->generation.speech);
+        generation.text = parse_text_sampling(request);
+        generation.seed = parse_seed(request);
+        generation.max_audio_tail_frames = runtime::parse_i64_option(request.options, {"max_audio_tail_frames"}).value_or(kDefaultAudioTailFrames);
+        if (generation.max_audio_tail_frames < 0) {
+            throw runtime::InvalidRequestError("LFM3-Audio max_audio_tail_frames must not be negative");
+        }
+        out.stream_frames_per_event = runtime::parse_positive_i64_option(request.options, {"stream_frames_per_event"}, kDefaultStreamFramesPerEvent);
+        out.return_codes = parse_request_bool(request, "return_codes");
+
+        return out;
+    }
+
+    // shortcut: no encoder or prefix cache across turns; add one when multi-turn latency matters.
+    std::unique_ptr<Lfm3Generator> start_reply(const RequestOptions & options, const runtime::AudioBuffer & audio, const std::vector<chat::ConversationTurn> & history) {
+        // The prompt is built from the questions' lengths, so that one past the room is turned away before any encoding.
+        std::vector<int64_t> question_tokens;
+        std::vector<std::vector<Lfm3Step>> replies;
+        for (const auto & turn : history) {
+            question_tokens.push_back(lfm3_question_tokens(turn.question));
+            replies.push_back(turn.reply);
+        }
+
+        auto prompt =
+            make_lfm3_s2s_prompt(model.tokenizer, options.system_prompt, question_tokens, replies, lfm3_question_tokens(audio), model.end_of_audio());
+        require_lfm3_conversation_room(static_cast<int64_t>(prompt.ids.size()), options.generation.max_steps);
+
+        Lfm3AudioEmbeddings embeddings;
+        const auto add = [&](const runtime::AudioBuffer & question) {
+            const auto samples = lfm3_audio_mono_16k(question);
+            const auto encoded = model.frontend->encode_audio(samples);
+            if (encoded.tokens != lfm3_question_tokens(question)) {
+                throw std::runtime_error("LFM3-Audio encoded a question into " + std::to_string(encoded.tokens) + " tokens, and its prompt has " +
+                                         std::to_string(lfm3_question_tokens(question)) + " slots for it");
+            }
+
+            embeddings.hidden = encoded.hidden;
+            embeddings.tokens += encoded.tokens;
+            embeddings.values.insert(embeddings.values.end(), encoded.values.begin(), encoded.values.end());
+            return samples;
+        };
+
+        for (const auto & turn : history) {
+            add(turn.question);
+        }
+
+        (void)add(audio);
+        debug::trace_log_scalar("lfm3_audio.session.audio_tokens", embeddings.tokens);
+        return model.generate(std::move(prompt), embeddings, options.generation);
+    }
+
+    std::unique_ptr<chat::Reply> bind_reply(std::shared_ptr<Lfm3Generator> generator, const RequestOptions & options) {
+        auto source = std::move(generator);
+        chat::ReplySource inference{
+            [source] { return source->next(); },
+            [source] { return source->ended(); },
+            [this](const std::vector<int32_t> & tokens) { return model.tokenizer.decode(tokens); }, {}};
+        inference.history = [source]() -> const std::vector<chat::ReplyStep> & { return source->steps(); };
+        auto * codec = model.codec.get();
+        chat::ReplyCodec audio{model.sample_rate(), 1,
+            [codec](const chat::AudioCodes & frames) { return codec->decode(frames); },
+            [codec] { codec->start_stream(); },
+            [codec](const chat::AudioCodes & frames) { return codec->push(frames); },
+            [codec] { return codec->finish(); }};
+        return std::make_unique<chat::Reply>(std::move(inference), std::move(audio),
+            chat::ReplyConfig{model.end_of_audio(), static_cast<size_t>(options.stream_frames_per_event), "", options.generation.max_steps});
+    }
+
+
+};
+
+Lfm3ChatSession::Lfm3ChatSession(runtime::TaskSpec task, runtime::SessionOptions options, std::shared_ptr<const Lfm3AudioAssets> assets,
+                                 std::shared_ptr<const engine::model_spec::ModelContract> contract)
+    : RuntimeSessionBase(validate_session_setup(task, std::move(options), require_contract(contract), runtime::VoiceTaskKind::SpeechToSpeech)) {
+    impl_.reset(new Impl{task, std::move(contract),
+                         Model(require_assets(std::move(assets)), RuntimeSessionBase::options(), execution_context(), true, true)});
+    bind_chat("LFM3-Audio", [this](const runtime::TaskRequest & request, chat::HistoryMode) {
+        require_prepared("LFM3-Audio chat");
+        auto & m = *impl_;
+        auto options = m.parse(request);
+        chat::UserTurn turn;
+        turn.max_audio_seconds = m.model.max_pass_seconds;
+        turn.output_sample_rate = m.model.sample_rate();
+        turn.history_format = lfm3_history_format(m.model.reply_checkpoint());
+        turn.max_reply_steps = options.generation.max_steps;
+        turn.return_codes = options.return_codes;
+        turn.reply = [this, options = std::move(options)](const runtime::AudioBuffer & input, const std::vector<chat::ConversationTurn> & history) {
+            return impl_->bind_reply(impl_->start_reply(options, input, history), options);
+        };
+        return turn;
+    });
+}
+
+Lfm3ChatSession::~Lfm3ChatSession() { chat::TaskSession::reset(); }
+
+std::string Lfm3ChatSession::family() const {
+    return kFamily;
+}
+
+runtime::VoiceTaskKind Lfm3ChatSession::task_kind() const {
+    return runtime::VoiceTaskKind::SpeechToSpeech;
+}
+
+runtime::RunMode Lfm3ChatSession::run_mode() const {
+    return impl_->task.mode;
+}
+
+void Lfm3ChatSession::prepare(const runtime::SessionPreparationRequest &) {
+    mark_prepared();
+}
+
+bool Lfm3ChatSession::reached_max_tokens() const {
+    return reply_limited();
+}
+
+namespace {
+
+// Liquid's published GGUFs have no model spec to resolve through, so they are
+// claimed here, as lfm2_audio claims its own; every other path goes to the
+// spec-backed loader, whose load_assets reads both layouts.
+class Loader final : public runtime::IVoiceModelLoader {
+public:
+    explicit Loader(std::shared_ptr<runtime::IVoiceModelLoader> spec_backed) : spec_backed_(std::move(spec_backed)) {}
+
+    std::string family() const override { return kFamily; }
+    runtime::CapabilitySet advertised_capabilities() const override { return spec_backed_->advertised_capabilities(); }
+
+    bool can_load(const runtime::ModelLoadRequest & request) const override {
+        if (request.family_hint && *request.family_hint != kFamily) {
+            return false;
+        }
+
+        if (is_lfm3_audio_gguf(request.model_path)) {
+            return true;
+        }
+        try {
+            const auto resources = model_spec::load_resource_bundle_for_family(request.model_path, kFamily);
+            const auto config_json = resources.parse_json("config");
+            const auto * model_type = config_json.find("model_type");
+            return model_type != nullptr && model_type->is_string() && model_type->as_string() == kFamily;
+        } catch (const std::exception &) {
+            return false;
+        }
+    }
+
+    runtime::ModelInspection inspect(const runtime::ModelLoadRequest & request) const override {
+        if (!is_lfm3_audio_gguf(request.model_path)) {
+            return spec_backed_->inspect(request);
+        }
+
+        const auto assets = load_lfm3_audio_assets(request.model_path);
+        const auto contract = runtime::require_model_contract(kFamily);
+        runtime::ModelInspection inspection;
+        inspection.model_root = assets->published_backbone.parent_path();
+        inspection.metadata = contract->metadata;
+        inspection.capabilities = contract->capabilities;
+        inspection.cli = contract->cli;
+        inspection.discovered_weights = {{"model", assets->model->source_path()}, {"mmproj", assets->codec_weights->source_path()}};
+        return inspection;
+    }
+
+    std::unique_ptr<runtime::ILoadedVoiceModel> load(const runtime::ModelLoadRequest & request) const override {
+        return spec_backed_->load(request);
+    }
+
+    runtime::ModelResourcePlan model_resources(const std::filesystem::path & model_path,
+                                               const std::unordered_map<std::string, std::string> & session_options) const override {
+        return spec_backed_->model_resources(model_path, session_options);
+    }
+
+private:
+    std::shared_ptr<runtime::IVoiceModelLoader> spec_backed_;
+};
+
+}  // namespace
+
+std::shared_ptr<runtime::IVoiceModelLoader> make_lfm3_audio_loader() {
+    runtime::SpecBackedVoiceModelConfig<Lfm3AudioAssets> config;
+    config.family = kFamily;
+    config.load_assets = load_lfm3_audio_assets;
+    config.create_session = create_lfm3_audio_session;
+    return std::make_shared<Loader>(runtime::make_spec_backed_voice_loader(std::move(config)));
+}
+
+}  // namespace engine::community_models::lfm3_audio

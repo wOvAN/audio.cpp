@@ -2,9 +2,7 @@
 
 #include "engine/community_models/kroko_asr/assets.h"
 #include "engine/community_models/kroko_asr/decoder.h"
-#include "engine/community_models/kroko_asr/encoder.h"
 #include "engine/community_models/kroko_asr/tokenizer.h"
-#include "engine/community_models/kroko_asr/zipformer.h"
 #include "engine/framework/model_spec/metadata.h"
 #include "engine/framework/runtime/session_base.h"
 #include "engine/framework/runtime/streaming_asr_session.h"
@@ -63,15 +61,16 @@ private:
     void flush_streaming_resampler();
     std::string request_language(
         const runtime::TaskRequest & request) const;
+    runtime::SpeechSegment input_segment(
+        runtime::SpeechSegment segment) const;
+    std::vector<runtime::SpeechSegment> input_segments() const;
 
     runtime::TaskSpec task_;
     std::shared_ptr<const KrokoASRAssets> assets_;
     std::shared_ptr<const engine::model_spec::ModelContract> contract_;
     KrokoTokenizer tokenizer_;
     KrokoTransducerDecoder decoder_;
-    KrokoEncoderRuntime subsampling_;
-    KrokoZipformerRuntime zipformer_;
-    std::vector<float> chunk_scratch_;
+    modules::ZipformerEncoderRuntime encoder_;
     KrokoDecodedTokens completed_decoded_;
     std::vector<runtime::SpeechSegment> endpoint_segments_;
     runtime::AudioBuffer streaming_audio_;
@@ -89,6 +88,9 @@ private:
     size_t streaming_peak_source_values_ = 0;
     int streaming_source_sample_rate_ = 0;
     int streaming_source_channels_ = 0;
+    // The rate of the audio the caller passed. Decoding runs on 16 kHz
+    // samples; reported spans are converted to samples of the input.
+    int input_sample_rate_ = 16000;
     float endpoint_rule1_silence_ = 2.4F;
     float endpoint_rule2_silence_ = 1.2F;
     float endpoint_rule3_utterance_ = 20.0F;

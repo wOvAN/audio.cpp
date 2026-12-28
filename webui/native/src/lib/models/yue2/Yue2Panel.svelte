@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import { jsonRequest, loadModel, models, runTask, unloadModel, uploadFile } from '$lib/api';
+  import { jsonRequest, loadModel, models, runTask, unloadModel, uploadFile, type ModelPackageSize } from '$lib/api';
   import MediaPreview from '$lib/MediaPreview.svelte';
+  import LoraGroup from '$lib/LoraGroup.svelte';
   import type { Translator } from '$lib/i18n';
-  import type { CatalogEntry, LoadedModel, ParamSpec, ServerHealth } from '$lib/types';
+  import type { CatalogEntry, InstallPackageChoice, LoadedModel, PackageLoadTarget, ParamSpec, ServerHealth } from '$lib/types';
+  import { resolveYue2ComponentChoices, type Yue2ComponentChoiceState } from './weights';
 
   export let lyrics = '';
   export let seed = 1234;
@@ -14,7 +16,13 @@
   export let catalogEntries: CatalogEntry[] = [];
   export let loadedModels: LoadedModel[] = [];
   export let server: ServerHealth | null = null;
+  export let modelId = 'yue2';
+  export let installPackages: InstallPackageChoice[] = [];
+  export let packageSizes: Record<string, ModelPackageSize> = {};
+  export let uiManaged = false;
   export let modelPathFor: (entry: CatalogEntry) => string = (entry) => entry.path;
+  export let loadTargetFor: (entry: CatalogEntry) => Promise<PackageLoadTarget | undefined>;
+  export let loadOptionsFor: (entry: CatalogEntry) => Record<string, string> = entry => entry.load_options || {};
   export let sessionOptionsFor: (entry: CatalogEntry) => Record<string, string> = (entry) => entry.session_options || {};
   export let refreshModels: () => Promise<void> = async () => {};
   export let log: (message: string) => void = () => {};
@@ -152,13 +160,14 @@
       }
       return;
     }
+    const target = await loadTargetFor(entry);
     await loadModel({
       id: entry.id,
-      path: modelPathFor(entry),
-      family: entry.family,
+      path: target?.model_path ?? modelPathFor(entry),
+      family: target?.family ?? entry.family,
       task: entry.task,
       mode: entry.mode || 'offline',
-      load_options: entry.load_options || {},
+      load_options: loadOptionsFor(entry),
       session_options: sessionOptionsFor(entry)
     });
   }
@@ -269,7 +278,15 @@
     }
   }
 
+  $: residentYue2 = loadedModels.find((model) => model.id === modelId && model.loaded);
   $: componentSpecs = specsByName(componentParamNames, paramSpecs);
+  $: componentChoiceStates = Object.fromEntries(componentSpecs.map((spec) => {
+    const key = spec.session_option || spec.name;
+    return [spec.name, resolveYue2ComponentChoices(spec, installPackages, packageSizes, {
+      uiManaged,
+      residentValue: residentYue2?.session_options?.[key]
+    })];
+  })) as Record<string, Yue2ComponentChoiceState>;
   $: coreSpecs = specsByName(coreParamNames, paramSpecs);
   $: abcSpecs = specsByName(abcParamNames, paramSpecs);
   $: semanticSpecs = specsByName(semanticParamNames, paramSpecs);
@@ -281,6 +298,7 @@
 </script>
 
 <div class="model-form yue2-form">
+  <p class="model-notice" role="note"><strong>GPU memory:</strong> Auxiliary models may retain GPU memory after unloading.</p>
   <div class="yue2-field wide">
     <label for="lyrics">{tr('request.lyrics')} <span>{tr('request.optional')}</span></label>
     <textarea id="lyrics" rows="5" bind:value={lyrics}
@@ -293,19 +311,28 @@
       <input id="seed" type="number" min="-1" max="4294967295" step="1" bind:value={seed} />
     </div>
     {#each componentSpecs as spec}
+      {@const state = componentChoiceStates[spec.name]}
       <div class="yue2-field">
         <label for={'param-' + spec.name}>{localizedParameterText(spec, 'label', tr)}</label>
-        <select id={'param-' + spec.name} value={String(advancedValues[spec.name] ?? '')}
+        <select id={'param-' + spec.name}
+          disabled={state?.missing}
+          value={String(advancedValues[spec.name] ?? '')}
           on:change={(event) => setParameterValue(spec, event.currentTarget.value)}>
-          {#each spec.choices || [] as choice}<option value={choice}>{choice}</option>{/each}
+          {#if state?.missing}
+            <option value="">{tr('yue2.noDownloadedWeights')}</option>
+          {:else}
+            {#each state?.choices || spec.choices || [] as choice}<option value={choice}>{choice}</option>{/each}
+          {/if}
         </select>
         {#if localizedParameterText(spec, 'info', tr)}<small>{localizedParameterText(spec, 'info', tr)}</small>{/if}
       </div>
     {/each}
   </div>
 
+  {#if specByName('ar_lora') || specByName('nar_lora')}
+  <LoraGroup selected={Number(Boolean(advancedValues.ar_lora)) + Number(Boolean(advancedValues.nar_lora))}>
   {#if specByName('ar_lora')}
-    <div class="yue2-grid">
+    <div class="lora-fields">
       <div class="yue2-field">
         <label for="param-ar_lora">AR LoRA adapter</label>
         <input id="param-ar_lora" type="text" placeholder="Server path (.safetensors)"
@@ -339,7 +366,7 @@
   {/if}
 
   {#if specByName('nar_lora')}
-    <div class="yue2-grid">
+    <div class="lora-fields">
       <div class="yue2-field">
         <label for="param-nar_lora">NAR LoRA adapter</label>
         <input id="param-nar_lora" type="text" placeholder="Server path (.safetensors)"
@@ -368,9 +395,12 @@
               setNamedParameter('nar_lora_scale', event.currentTarget.valueAsNumber);
             }
           }} />
-        <small>Scales the LoRA deltas only; any full vae2llm/llm2vae projection replacement in the adapter stays at full strength.</small>
       </div>
     </div>
+    <small>Scales the LoRA deltas only; any full vae2llm/llm2vae projection replacement in the adapter stays at full strength.</small>
+  {/if}
+
+  </LoraGroup>
   {/if}
 
   <div class="yue2-grid yue2-grid-core">
@@ -425,7 +455,6 @@
             }} />
           <span>Unload SheetSage2 after conversion</span>
         </label>
-        <small class="yue2-error">Warning: VRAM may remain in use after unloading.</small>
         <input id="yue2-cover-audio" class="file file-native" type="file" accept="audio/*"
           bind:this={coverAudioInput}
           on:change={(event) => coverAudioFile = event.currentTarget.files?.[0] || null} />

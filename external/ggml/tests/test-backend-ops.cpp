@@ -1197,6 +1197,7 @@ struct test_case {
     }
 
     virtual bool run_whole_graph() { return false; }
+    virtual ggml_op execution_probe_op() const { return GGML_OP_NONE; }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
 
     ggml_cgraph * gf = nullptr;
@@ -1431,7 +1432,7 @@ struct test_case {
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
             if (err > ud->tc->max_err(ud->backend1)) {
-                printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
+                printf("[%s] ERR = %.9g > %.9g ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
                 //    printf("%5d %9.6f %9.6f, diff = %9.6f\n", i, f1[i], f2[i], f1[i] - f2[i]);
                 //}
@@ -1469,7 +1470,8 @@ struct test_case {
         return test_passed ? test_status_t::OK : test_status_t::FAIL;
     }
 
-    bool eval_perf(ggml_backend_t backend, const char * op_names_filter, printer * output_printer) {
+    bool eval_perf(ggml_backend_t backend, const char * op_names_filter, printer * output_printer, bool * executed = nullptr, bool single_graph = false) {
+        if (executed) *executed = false;
         mode = MODE_PERF;
 
         static const size_t graph_nodes = 8192;
@@ -1514,6 +1516,7 @@ struct test_case {
         ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
         ggml_build_forward_expand(gf, out);
 
+        if (executed) *executed = true;
         // warmup run
         ggml_status status = ggml_backend_graph_compute(backend, gf);
         if (status != GGML_STATUS_SUCCESS) {
@@ -1539,6 +1542,8 @@ struct test_case {
             size_t target_size = is_cpu ? target_size_cpu : target_size_gpu;
             n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
         }
+
+        if (single_graph) n_runs = 1;
 
         // duplicate the op
         for (int i = 1; i < n_runs; i++) {
@@ -1992,6 +1997,10 @@ struct test_unary : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         float min = -150.f;
         float max =  150.f;
+
+        if (op == GGML_UNARY_OP_RSQRT) {
+            min = 1.0e-4f;
+        }
 
         // Keep FP16 exp/expm1 inputs in-range so all backends stay finite instead of
         // disagreeing on whether overflow saturates to max-F16 or produces +inf.
@@ -2994,6 +3003,55 @@ struct test_cont : public test_case {
     }
 };
 
+struct test_affine : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int axis;
+    const int prefix;
+    test_affine(std::array<int64_t, 4> shape, int channel_axis, int offset = 0)
+        : ne(shape), axis(channel_axis), prefix(offset) {}
+    std::string vars() override { return VARS_TO_STR3(ne, axis, prefix); }
+    double max_nmse_err() override { return 0; }
+    ggml_tensor * build_graph(ggml_context *ctx) override {
+        const auto operand = [&](int64_t count) {
+            auto *base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, count + prefix);
+            ggml_set_param(base);
+            return prefix ? ggml_view_1d(ctx, base, count, prefix * sizeof(float)) : base;
+        };
+        auto *x = ggml_reshape_4d(ctx, operand(ne[0]*ne[1]*ne[2]*ne[3]), ne[0], ne[1], ne[2], ne[3]);
+        auto *scale = operand(ne[axis]);
+        auto *bias = operand(ne[axis]);
+        return ggml_affine(ctx, x, scale, bias, axis);
+    }
+};
+
+// Explicit CUDA copy lowering: CPU's ordinary CONT is the independent reference.
+struct test_cont_tiled : public test_case {
+    const std::array<int64_t, 4> ne;
+    const std::array<int, 4> permutation;
+    const int64_t slice_prefix;
+    const bool tiled;
+
+    test_cont_tiled(std::array<int64_t, 4> shape, std::array<int, 4> axes, int64_t prefix = 0, bool enable_tiled = true)
+        : ne(shape), permutation(axes), slice_prefix(prefix), tiled(enable_tiled) {}
+
+    std::string vars() override {
+        return std::string("cuda_tiled=") + (tiled ? "1," : "0,") + VARS_TO_STR3(ne, permutation, slice_prefix);
+    }
+
+    double max_nmse_err() override { return 0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * src = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0] + slice_prefix, ne[1], ne[2], ne[3]);
+        ggml_set_param(src);
+        auto * input = slice_prefix ? ggml_view_4d(ctx, src, ne[0], ne[1], ne[2], ne[3],
+            src->nb[1], src->nb[2], src->nb[3], slice_prefix*sizeof(float)) : src;
+        input = ggml_permute(ctx, input, permutation[0], permutation[1], permutation[2], permutation[3]);
+        auto * out = ggml_cont(ctx, input);
+        if (tiled) ggml_cont_set_lowering(out, GGML_CONT_LOWERING_CUDA_TILED);
+        return out;
+    }
+};
+
 // GGML_OP_ADD
 // GGML_OP_SUB
 // GGML_OP_MUL
@@ -3293,12 +3351,43 @@ struct test_norm : public test_case {
     }
 };
 
+// GGML_OP_ADD + GGML_OP_UNARY (SiLU)
+struct test_bias_unary : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int reshapes, protect;
+    ggml_tensor * protected_sum = nullptr;
+    ggml_tensor * result = nullptr;
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return protected_sum ? std::vector<ggml_tensor *>{protected_sum, result} : std::vector<ggml_tensor *>{result};
+    }
+    test_bias_unary(std::array<int64_t, 4> ne, int reshapes = 0, int protect = 0)
+        : ne(ne), reshapes(reshapes), protect(protect) {}
+    std::string op_desc(ggml_tensor *) override { return "BIAS_UNARY"; }
+    std::string vars() override { return VARS_TO_STR3(ne, reshapes, protect); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 0; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        auto * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_param(x); ggml_set_param(bias);
+        auto * sum = protect == 3 ? ggml_add_inplace(ctx, x, bias) : ggml_add(ctx, x, bias);
+        protected_sum = protect == 1 ? sum : nullptr;
+        if (protect == 1) ggml_set_output(sum);
+        auto * input = sum;
+        for (int i = 0; i < reshapes; ++i) input = ggml_reshape_4d(ctx, input, ne[0], ne[1], ne[2], ne[3]);
+        auto * out = ggml_silu(ctx, input);
+        result = protect == 2 ? ggml_add(ctx, out, sum) : out;
+        return result;
+    }
+};
+
 // GGML_OP_NORM + GGML_OP_MUL + GGML_OP_ADD
 struct test_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     float eps;
     const bool broadcast;
+    const int protect;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3308,14 +3397,14 @@ struct test_norm_mul_add : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, eps, broadcast);
+        return VARS_TO_STR5(type, ne, eps, broadcast, protect);
     }
 
     test_norm_mul_add(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {128, 2, 1, 1},
             float eps = 1e-5f,
-            bool broadcast = false)
-        : type(type), ne(ne), eps(eps), broadcast(broadcast) {}
+            bool broadcast = false, int protect = 0)
+        : type(type), ne(ne), eps(eps), broadcast(broadcast), protect(protect) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         std::array<int64_t, 4> broadcast_dims = {ne[0], ne[1] * 2, ne[2] * 2, ne[3] * 2};
@@ -3331,6 +3420,8 @@ struct test_norm_mul_add : public test_case {
 
         ggml_tensor * n = ggml_norm(ctx, a, eps);
         ggml_tensor * m = ggml_mul(ctx, n, w);
+        if (protect & 1) ggml_set_output(n);
+        if (protect & 2) ggml_set_output(m);
         ggml_tensor * out = ggml_add(ctx, m, b);
         ggml_set_name(out, "out");
         return out;
@@ -3344,16 +3435,24 @@ struct test_rms_norm : public test_case {
     const float eps;
     const bool inplace; // whether to do the operation inplace
 
+    const bool multiply;
+
+    std::string op_desc(ggml_tensor * t) override {
+        return multiply ? "RMS_NORM_MUL" : test_case::op_desc(t);
+    }
+
+    bool run_whole_graph() override { return multiply; }
+
     std::string vars() override {
-        return VARS_TO_STR5(type, ne, v, eps, inplace);
+        return VARS_TO_STR6(type, ne, v, eps, inplace, multiply);
     }
 
     test_rms_norm(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
             bool v = false,
             float eps = 1e-6f,
-            bool inplace = false)
-        : type(type), ne(ne), v(v), eps(eps), inplace(inplace) {}
+            bool inplace = false, bool multiply = false)
+        : type(type), ne(ne), v(v), eps(eps), inplace(inplace), multiply(multiply) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -3370,6 +3469,10 @@ struct test_rms_norm : public test_case {
             out = ggml_rms_norm_inplace(ctx, a, eps);
         } else {
             out = ggml_rms_norm(ctx, a, eps);
+        }
+        if (multiply) {
+            ggml_tensor * weight = ggml_new_tensor_1d(ctx, type, a->ne[0]);
+            out = ggml_mul(ctx, out, weight);
         }
         ggml_set_name(out, "out");
 
@@ -3427,6 +3530,58 @@ struct test_rms_norm_back : public test_case {
 };
 
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD
+// Per-channel RMS weighting used by decoder blocks. Keep the weight leaf
+// before RMS_NORM, so graph adjacency matches the production fusion pattern.
+struct test_rms_norm_mul_vector : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool strided;
+    const int protect; // 1: explicitly requested norm output; 2: another consumer
+    ggml_tensor * protected_norm = nullptr;
+    ggml_tensor * weighted_output = nullptr;
+
+    test_rms_norm_mul_vector(std::array<int64_t, 4> ne, bool strided = false, int protect = 0)
+        : ne(ne), strided(strided), protect(protect) {}
+
+    std::string op_desc(ggml_tensor *) override { return "RMS_NORM_MUL_VECTOR"; }
+    std::string vars() override { return VARS_TO_STR3(ne, strided, protect); }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return protect == 1 ? std::vector<ggml_tensor *>{protected_norm, weighted_output}
+                            : std::vector<ggml_tensor *>{weighted_output};
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * weight = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        if (strided) {
+            weight = ggml_view_1d(ctx, weight, ne[0] / 2, 0);
+        }
+        // Make the weight available before the candidate pair is visited.
+        a = ggml_add(ctx, a, weight);
+        if (strided) {
+            a = ggml_view_4d(ctx, a, ne[0] / 2, ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+        }
+        ggml_tensor * norm = ggml_rms_norm(ctx, a, 1e-6f);
+        if (protect == 1) {
+            ggml_set_output(norm);
+            protected_norm = norm;
+        }
+        ggml_tensor * out = ggml_mul(ctx, norm, weight);
+        if (protect == 2) {
+            out = ggml_add(ctx, out, norm);
+        }
+        ggml_set_name(out, "weighted_norm");
+        weighted_output = out;
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -3763,6 +3918,7 @@ struct test_ssm_scan : public test_case {
             B = ggml_new_tensor_4d(ctx, type, d_state,  n_group, n_seq_tokens, n_seqs);
             C = ggml_new_tensor_4d(ctx, type, d_state,  n_group, n_seq_tokens, n_seqs);
         }
+        ggml_set_name(A, "A");
         ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32,  n_seqs);
         ggml_tensor * out = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids);
         return out;
@@ -3784,6 +3940,9 @@ struct test_ssm_scan : public test_case {
                     std::shuffle(data.begin(), data.end(), rng);
                     ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
                 }
+            } else if (strcmp(t->name, "A") == 0) {
+                // Stable SSM decay, including long scans.
+                init_tensor_uniform(t, -1.0f, -0.1f);
             } else {
                 init_tensor_uniform(t);
             }
@@ -3967,8 +4126,10 @@ struct test_mul_mat : public test_case {
     const int64_t k_v; // size of k in memory, resulting in a non-contiguous view for k_v > k, no view for k_v == 0
     const uint32_t o; // number of outputs
 
+    const bool wide_rhs;
+
     std::string vars() override {
-        return VARS_TO_STR10(type_a, type_b, m, n, k, bs, nr, per, k_v, o);
+        return VARS_TO_STR10(type_a, type_b, m, n, k, bs, nr, per, k_v, o) + (wide_rhs ? ",wide_rhs=1" : "");
     }
 
     double max_nmse_err() override {
@@ -3997,8 +4158,8 @@ struct test_mul_mat : public test_case {
             std::array<int64_t, 2> bs = {10, 10},
             std::array<int64_t, 2> nr = {2, 2},
             std::array<int64_t, 4> per = {0, 1, 2, 3},
-            int64_t k_v = 0, uint32_t o = 1)
-        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o) {}
+            int64_t k_v = 0, uint32_t o = 1, bool wide_rhs = false)
+        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o), wide_rhs(wide_rhs) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // C^T = A * B^T: (k, m) * (k, n) => (m, n)
@@ -4063,11 +4224,36 @@ struct test_mul_mat : public test_case {
         return out;
     }
 
+    void initialize_tensors(ggml_context * ctx) override {
+        if (!wide_rhs) {
+            test_case::initialize_tensors(ctx);
+            return;
+        }
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "b") == 0) init_tensor_uniform(t, 100000.0f, 200000.0f);
+            else init_tensor_uniform(t, 0.001f, 0.002f);
+        }
+    }
+
     bool run_whole_graph() override { return o > 1; }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// Compare the final output row directly so a missing blank-token row cannot
+// disappear in a normalized error averaged over a large vocabulary.
+struct test_mul_mat_tail : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string vars() override { return test_mul_mat::vars() + ",tail_only=1"; }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * output = test_mul_mat::build_graph(ctx);
+        auto * tail = ggml_view_4d(ctx, output, 1, output->ne[1], output->ne[2], output->ne[3],
+            output->nb[1], output->nb[2], output->nb[3], (output->ne[0] - 1) * sizeof(float));
+        return ggml_cont(ctx, tail);
     }
 };
 
@@ -4965,9 +5151,12 @@ struct test_pool2d : public test_case {
     // padding
     const int p0;
     const int p1;
+    const int row_pad;
+    const int offset;
 
     std::string vars() override {
-        return VARS_TO_STR9(pool_type, type_input, ne_input, k0, k1, s0, s1, p0, p1);
+        return VARS_TO_STR9(pool_type, type_input, ne_input, k0, k1, s0, s1, p0, p1) +
+            (row_pad || offset ? "," + VARS_TO_STR2(row_pad, offset) : "");
     }
 
     test_pool2d(ggml_op_pool pool_type = GGML_OP_POOL_AVG,
@@ -4975,12 +5164,18 @@ struct test_pool2d : public test_case {
             std::array<int64_t, 4> ne_input = {10, 10, 3, 1}, // [input_width, input_height, input_channels, 1]
             int k0 = 3, int k1 = 3,
             int s0 = 1, int s1 = 1,
-            int p0 = 1, int p1 = 1)
-        : pool_type(pool_type), type_input(type_input), ne_input(ne_input), k0(k0), k1(k1), s0(s0), s1(s1), p0(p0), p1(p1) {}
+            int p0 = 1, int p1 = 1, int row_pad = 0, int offset = 0)
+        : pool_type(pool_type), type_input(type_input), ne_input(ne_input), k0(k0), k1(k1), s0(s0), s1(s1), p0(p0), p1(p1), row_pad(row_pad), offset(offset) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * input = ggml_new_tensor(ctx, type_input, 4, ne_input.data());
+        auto storage_shape = ne_input;
+        storage_shape[0] += row_pad + offset;
+        ggml_tensor * input = ggml_new_tensor(ctx, type_input, 4, storage_shape.data());
         ggml_set_param(input);
+        if (row_pad || offset) {
+            input = ggml_view_4d(ctx, input, ne_input[0], ne_input[1], ne_input[2], ne_input[3],
+                input->nb[1], input->nb[2], input->nb[3], offset * ggml_type_size(type_input));
+        }
         ggml_set_name(input, "input");
 
         ggml_tensor * out = ggml_pool_2d(ctx, input, pool_type, k0, k1, s0, s1, p0, p1);
@@ -5026,24 +5221,25 @@ struct test_conv_transpose_1d : public test_case {
     const std::array<int64_t, 4> ne_input;
     const std::array<int64_t, 4> ne_kernel;
 
+    const ggml_type kernel_type;
     const int s0; // stride
     const int p0; // padding
     const int d0; // dilation
 
     std::string vars() override {
-        return VARS_TO_STR5(ne_input, ne_kernel, s0, p0, d0);
+        return VARS_TO_STR6(ne_input, ne_kernel, s0, p0, d0, kernel_type);
     }
 
     test_conv_transpose_1d(std::array<int64_t, 4> ne_input = {197, 32, 1, 1}, // [input_width, input_channels, 1 /* assert in cpu kernel*/, 1 (should be batch)]
                            std::array<int64_t, 4> ne_kernel = {16, 32, 32, 1}, // [kernel_width, output_channels, input_channels, 1 (should be batch)]
-                           int s0 = 1, int p0 = 0, int d0 = 1)
-        : ne_input(ne_input), ne_kernel(ne_kernel), s0(s0), p0(p0), d0(d0) {}
+                           int s0 = 1, int p0 = 0, int d0 = 1, ggml_type kernel_type = GGML_TYPE_F32)
+        : ne_input(ne_input), ne_kernel(ne_kernel), kernel_type(kernel_type), s0(s0), p0(p0), d0(d0) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * input = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_input.data());
         ggml_set_name(input, "input");
 
-        ggml_tensor * kernel = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_kernel.data());
+        ggml_tensor * kernel = ggml_new_tensor(ctx, kernel_type, 4, ne_kernel.data());
         ggml_set_name(kernel, "kernel");
 
         ggml_tensor * out = ggml_conv_transpose_1d(ctx, kernel, input, s0, p0, d0);
@@ -5160,9 +5356,10 @@ struct test_im2col_3d : public test_case {
 
     const int64_t IC;
     const bool v;
+    const size_t offset;
 
     std::string vars() override {
-        return VARS_TO_STR16(type_input, type_kernel, dst_type, ne_input, ne_kernel, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2, v);
+        return VARS_TO_STR16(type_input, type_kernel, dst_type, ne_input, ne_kernel, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2, v) + ",offset=" + std::to_string(offset);
     }
 
     test_im2col_3d(ggml_type type_input = GGML_TYPE_F32, ggml_type type_kernel = GGML_TYPE_F16, ggml_type dst_type = GGML_TYPE_F32,
@@ -5172,8 +5369,10 @@ struct test_im2col_3d : public test_case {
                 int s0 = 1, int s1 = 1, int s2 = 1,
                 int p0 = 1, int p1 = 1, int p2 = 1,
                 int d0 = 1, int d1 = 1, int d2 = 1,
-                bool v = false)
-        : type_input(type_input), type_kernel(type_kernel), dst_type(dst_type), ne_input(ne_input), ne_kernel(ne_kernel), s0(s0), s1(s1), s2(s2), p0(p0), p1(p1), p2(p2), d0(d0), d1(d1), d2(d2), IC(IC), v(v) {}
+                bool v = false, size_t offset = 0)
+        : type_input(type_input), type_kernel(type_kernel), dst_type(dst_type), ne_input(ne_input), ne_kernel(ne_kernel), s0(s0), s1(s1), s2(s2), p0(p0), p1(p1), p2(p2), d0(d0), d1(d1), d2(d2), IC(IC), v(v), offset(offset) {}
+
+    double max_err(ggml_backend_t) override { return 0.0; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * input = ggml_new_tensor(ctx, type_input, 4, ne_input.data());
@@ -5181,7 +5380,7 @@ struct test_im2col_3d : public test_case {
         ggml_set_name(input, "input");
 
         if (v) {
-            input = ggml_view_4d(ctx, input, ne_input[0] - 2, ne_input[1] - 2, ne_input[2] - 2, ne_input[3] - 2, input->nb[1], input->nb[2], input->nb[3], 0);
+            input = ggml_view_4d(ctx, input, ne_input[0] - 2, ne_input[1] - 2, ne_input[2] - 2, ne_input[3] - 2, input->nb[1], input->nb[2], input->nb[3], offset);
             ggml_set_name(input, "view_of_input");
         }
 
@@ -5330,6 +5529,56 @@ struct test_conv_2d_dw : public test_case {
     }
 };
 
+// Explicit temporal depthwise row lowering against the independent CPU op.
+struct test_conv_2d_dw_rows : public test_case {
+    const int width, height, channels, batches, taps, stride, padding, dilation;
+    test_conv_2d_dw_rows(int w, int h, int c, int n, int k, int s, int p, int d)
+        : width(w), height(h), channels(c), batches(n), taps(k), stride(s), padding(p), dilation(d) {}
+    std::string vars() override {
+        return "lowering=rows," + VARS_TO_STR8(width, height, channels, batches, taps, stride, padding, dilation);
+    }
+    double max_nmse_err() override { return 1e-12; }
+    ggml_tensor *build_graph(ggml_context *ctx) override {
+        auto *x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, height, channels, batches);
+        auto *w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, taps, 1, channels);
+        auto *out = ggml_conv_2d_dw_direct(ctx, w, x, 1, stride, 0, padding, 1, dilation);
+        ggml_conv_2d_dw_set_lowering(out, GGML_CONV_2D_DW_LOWERING_CUDA_ROWS);
+        return out;
+    }
+};
+
+// Sparse stencil: compare CUDA with an independent FP64 scalar CPU oracle.
+struct test_conv_2d_dw_sparse : public test_case {
+    const std::array<int64_t, 4> ne;
+    const std::vector<int32_t> offsets;
+    const int prefix;
+    test_conv_2d_dw_sparse(std::array<int64_t,4> shape, std::vector<int32_t> positions, int offset = 0)
+        : ne(shape), offsets(std::move(positions)), prefix(offset) {}
+    std::string vars() override {
+        std::string s = VARS_TO_STR2(ne, prefix) + ",offsets=[";
+        for (size_t i = 0; i < offsets.size(); ++i) s += (i ? "," : "") + std::to_string(offsets[i]);
+        return s + "]";
+    }
+    double max_nmse_err() override { return 1e-12; }
+    ggml_tensor *build_graph(ggml_context *ctx) override {
+        const int64_t taps = static_cast<int64_t>(offsets.size() / 2);
+        const int64_t count = ne[0]*ne[1]*ne[2]*ne[3];
+        auto *base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, count + prefix);
+        auto *input = prefix ? ggml_view_1d(ctx, base, count, prefix*sizeof(float)) : base;
+        input = ggml_reshape_4d(ctx, input, ne[0], ne[1], ne[2], ne[3]);
+        auto *weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, taps, ne[2]);
+        auto *positions = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, taps);
+        ggml_set_name(positions, "sparse_offsets");
+        return ggml_conv_2d_dw_sparse(ctx, weights, input, positions);
+    }
+    void initialize_tensors(ggml_context *ctx) override {
+        test_case::initialize_tensors(ctx);
+        for (ggml_tensor *t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t))
+            if (strcmp(t->name, "sparse_offsets") == 0)
+                ggml_backend_tensor_set(t, offsets.data(), 0, offsets.size()*sizeof(int32_t));
+    }
+};
+
 // GGML_OP_CONV_3D
 struct test_conv_3d : public test_case {
     // Logical 5D dimensions
@@ -5406,16 +5655,17 @@ struct test_concat : public test_case {
     const int64_t ne_b_d;
     const int dim;
     const int v; // view (1 << 0: non-cont a, 1 << 1: non-cont b)
+    const bool shared_source;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne_a, ne_b_d, dim, v);
+        return VARS_TO_STR6(type, ne_a, ne_b_d, dim, v, shared_source);
     }
 
     test_concat(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {10, 5, 5, 5},
             int64_t ne_b_d = 5,
-            int dim = 2, int v = 0)
-        : type(type), ne_a(ne_a), ne_b_d(ne_b_d), dim(dim), v(v) {}
+            int dim = 2, int v = 0, bool shared_source = false)
+        : type(type), ne_a(ne_a), ne_b_d(ne_b_d), dim(dim), v(v), shared_source(shared_source) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto ne_b = ne_a;
@@ -5445,6 +5695,7 @@ struct test_concat : public test_case {
             ggml_set_name(b, "b");
         }
 
+        if (shared_source) b = a;
         ggml_tensor * out = ggml_concat(ctx, a, b, dim);
         ggml_set_name(out, "out");
 
@@ -6049,22 +6300,32 @@ struct test_group_norm : public test_case {
     const std::array<int64_t, 4> ne;
     const int32_t num_groups;
     const float eps;
+    const bool view;
+    const bool inplace;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, num_groups, eps);
+        return VARS_TO_STR6(type, ne, num_groups, eps, view, inplace);
     }
 
     test_group_norm(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 64, 320, 1},
             int32_t num_groups = 32,
-            float eps = 1e-6f)
-        : type(type), ne(ne), num_groups(num_groups), eps(eps) {}
+            float eps = 1e-6f, bool view = false, bool inplace = false)
+        : type(type), ne(ne), num_groups(num_groups), eps(eps), view(view), inplace(inplace) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * a;
+        if (view) {
+            ggml_tensor * base = ggml_new_tensor_4d(ctx, type, ne[0] + 3, ne[1] + 2, ne[2] + 1, ne[3]);
+            a = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3],
+                            base->nb[1], base->nb[2], base->nb[3], ggml_type_size(type));
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+        }
         ggml_set_name(a, "a");
 
-        ggml_tensor * out = ggml_group_norm(ctx, a, num_groups, eps);
+        ggml_tensor * out = inplace ? ggml_group_norm_inplace(ctx, a, num_groups, eps)
+                                  : ggml_group_norm(ctx, a, num_groups, eps);
         ggml_set_name(out, "out");
 
         return out;
@@ -7631,6 +7892,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_get_rows(type,     256,   5,         4, 700, 100, false));
     }
 
+    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                           GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
+                           GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+        test_cases.emplace_back(new test_get_rows(type, 1024, 2049, 1, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(type, 768, 17, 12, 3, 2, true));
+    }
+
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ4_NL, 32, 17, 4, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ4_NL, 288, 17, 8, 3, 2, true));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
     for (ggml_type type : all_types) {
         for (int b : {1, 7}) {
@@ -7683,7 +7953,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    for (ggml_type type_input : {GGML_TYPE_F32}) {
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_conv_transpose_2d({32, 8, 32, 1}, {2, 2, 16, 32}, 2, type));
+        test_cases.emplace_back(new test_conv_transpose_2d({17, 9, 7, 1}, {3, 2, 5, 7}, 2, type));
+        test_cases.emplace_back(new test_conv_transpose_2d({11, 7, 3, 1}, {1, 2, 4, 3}, 3, type));
+        test_cases.emplace_back(new test_conv_transpose_2d({9, 5, 7, 1}, {5, 3, 9, 7}, 2, type));
+    }
+
+    // Wide BF16 RHS exercises the tiled path; small RHS retains the matvec path.
+    for (int n : {1, 4, 5, 33}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 71, n, 63, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 128, 512, 1024, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 65, 35, 127, {2, 2}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 128, 5, 65,
+        {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, true));
+
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (ggml_op_pool pool : {GGML_OP_POOL_AVG, GGML_OP_POOL_MAX}) {
+            test_cases.emplace_back(new test_pool2d(pool, type, {17, 13, 3, 2}, 2, 3, 2, 2, 1, 1));
+            test_cases.emplace_back(new test_pool2d(pool, type, {17, 13, 3, 2}, 2, 3, 2, 2, 1, 1, 3, 1));
+            test_cases.emplace_back(new test_pool2d(pool, type, {8192, 128, 16, 1}, 2, 2, 2, 2, 0, 0));
+        }
+    }
+
+    for (ggml_type type_input : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         for (ggml_op_pool pool_type : {GGML_OP_POOL_AVG, GGML_OP_POOL_MAX}) {
             for (int k0 : {1, 3}) {
                 for (int k1 : {1, 3}) {
@@ -7769,6 +8063,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {2, 2, 1536, 729}, {2, 2, 1536, 4096}, 1, 1, 0, 0, 1, 1, true));
 
     // im2col 3D
+    // Non-cubic kernels, batched/strided views, and nonzero buffer offsets.
+    for (ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (bool view : {false, true}) {
+            test_cases.emplace_back(new test_im2col_3d(
+                GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {13, 11, 9, 6}, {2, 3, 2, 8},
+                2, 2, 1, 2, 1, 2, 1, 2, 1, 2, view, view ? sizeof(float) : 0));
+        }
+        // More workgroups than fit in one dispatch dimension, including a view offset.
+        test_cases.emplace_back(new test_im2col_3d(
+            GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {516, 516, 5, 5}, {3, 3, 3, 192},
+            3, 1, 1, 1, 0, 0, 0, 1, 1, 1, true, sizeof(float)));
+        test_cases.emplace_back(new test_im2col_3d(
+            GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {7, 5, 3, 2}, {1, 1, 1, 2},
+            1, 1, 1, 1, 0, 0, 0, 1, 1, 1));
+    }
     test_cases.emplace_back(new test_im2col_3d(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32));
     test_cases.emplace_back(new test_im2col_3d(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_im2col_3d(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -7883,6 +8192,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // these cases are verified (pass) in Intel(R) Data Center GPU Max 1100 (sycl backend) and NV A30 (cuda backend)
     // test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {1024, 1024, 256, 1}, {3, 3, 256, 1}, 1, 1, 1, 1, 1, 1, true));
     // test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32, {1024, 1024, 256, 1}, {3, 3, 256, 1}, 1, 1, 1, 1, 1, 1, true));
+
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({1,1,1,1}, {0,0}));
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({3,7,2,2}, {-2,0,0,0,1,0}));
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({4,5,3,2}, {-1,-1,0,0,2,1}));
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({17,13,5,1}, {1000,0,-1000,0,0,1000,0,-1000,1,0}));
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({88,31,7,2}, {-3,0,-1,0,0,0,1,0,5,0}));
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({129,17,3,2}, {3,-2,-2,3,0,0,1,1,-1,-1}));
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({260,37,4,1}, {7,1,-4,2,0,0,1,-3,-9,-2,3,1,3,1}));
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({16,11,3,2}, {-1,0,0,0,2,1}, 1));
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({7,19,2,2}, {10000,10000}));
+    test_cases.emplace_back(new test_conv_2d_dw_sparse({4,262149,1,1}, {0,-1,0,0,0,1}));
+    test_cases.emplace_back(new test_conv_2d_dw_rows(1, 7, 3, 2, 3, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_dw_rows(3, 17, 2, 1, 1, 1, 0, 1));
+    test_cases.emplace_back(new test_conv_2d_dw_rows(4, 17, 5, 2, 3, 2, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_dw_rows(17, 41, 7, 2, 5, 1, 6, 3));
+    test_cases.emplace_back(new test_conv_2d_dw_rows(88, 201, 16, 2, 15, 1, 7, 1));
+    test_cases.emplace_back(new test_conv_2d_dw_rows(129, 67, 3, 2, 7, 2, 9, 3));
+    test_cases.emplace_back(new test_conv_2d_dw_rows(260, 127, 4, 1, 31, 1, 15, 1));
+    test_cases.emplace_back(new test_conv_2d_dw_rows(16, 19, 2, 1, 3, 1, 0, 2));
 
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9}, 1, 0, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9}, 1, 0, 1, true));
@@ -8049,6 +8377,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 2, 3, 4}, {1, 0, 2, 3})); // cpy not-contiguous
         }
     }
+    for (ggml_type type_src : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (ggml_type type_dst : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+            test_cases.emplace_back(new test_cpy(type_src, type_dst, {5, 3, 2, 1}));
+            test_cases.emplace_back(new test_cpy(type_src, type_dst, {5, 3, 2, 1}, {0, 2, 1, 3}, {1, 0, 2, 3}));
+            test_cases.emplace_back(new test_cpy(type_src, type_dst, {1, 1, 1, 1}));
+        }
+    }
+    // A true transpose and a contiguous singleton-width source both satisfy CUDA's
+    // source stride check. Neither can use a dense store into a permuted destination.
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_I32}) {
+        test_cases.emplace_back(new test_cpy(type, type, {128, 64, 16, 1}, {1, 0, 2, 3}, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_cpy(type, type, {1, 2560, 17, 1}, {}, {0, 2, 1, 3}));
+    }
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_I32, {256, 2, 3, 4}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_I32, {256, 2, 3, 4}, {1, 0, 2, 3}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_I32, GGML_TYPE_F32, {256, 2, 3, 4}));
@@ -8075,6 +8416,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    for (int axis = 0; axis < 4; ++axis) {
+        test_cases.emplace_back(new test_affine({13, 7, 11, 3}, axis));
+        test_cases.emplace_back(new test_affine({128, 65, 17, 2}, axis));
+        test_cases.emplace_back(new test_affine({1, 1, 1, 1}, axis));
+        test_cases.emplace_back(new test_affine({128, 65, 17, 2}, axis, 1));
+    }
+    // Identical layouts with/without the opt-in lowering: existing tiled
+    // transpose, collapsed axes, and a strided-row copy.
+    for (const bool tiled : {false, true}) {
+        test_cases.emplace_back(new test_cont_tiled({129, 257, 3, 2}, {1, 0, 2, 3}, 0, tiled));
+        test_cases.emplace_back(new test_cont_tiled({128, 257, 65, 3}, {1, 2, 0, 3}, 0, tiled));
+        test_cases.emplace_back(new test_cont_tiled({140, 7, 5, 3}, {0, 2, 1, 3}, 4, tiled));
+    }
+    test_cases.emplace_back(new test_cont_tiled({7, 11, 13, 2}, {1, 2, 0, 3}));
+    test_cases.emplace_back(new test_cont_tiled({17, 7, 11, 3}, {2, 0, 1, 3}));
+    test_cases.emplace_back(new test_cont_tiled({19, 7, 5, 2}, {1, 0, 2, 3}));
+    test_cases.emplace_back(new test_cont_tiled({31, 7, 5, 3}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_cont_tiled({12, 7, 5, 3}, {0, 2, 1, 3}, 4));
+    test_cases.emplace_back(new test_cont_tiled({17, 7, 5, 3}, {0, 2, 1, 3}, 1));
+    test_cases.emplace_back(new test_cont_tiled({19, 7, 3, 2}, {1, 0, 2, 3}, 1));
+    test_cases.emplace_back(new test_cont_tiled({140, 7, 5, 3}, {0, 2, 1, 3}, 4));
+    test_cases.emplace_back(new test_cont_tiled({257, 3, 5, 2}, {0, 2, 1, 3}, 1));
+    test_cases.emplace_back(new test_cont_tiled({41, 37, 67, 9}, {1, 2, 0, 3}));
+    test_cases.emplace_back(new test_cont_tiled({4, 262149, 1, 1}, {0, 1, 2, 3}, 4));
+    // Exercise a second grid-stride iteration in the explicit transpose kernel.
+    test_cases.emplace_back(new test_cont_tiled({32, 32, 1, 65536}, {1, 0, 2, 3}));
+    test_cases.emplace_back(new test_cont_tiled({1, 1, 1, 1}, {0, 1, 2, 3}));
 
     auto add_test_bin_bcast = [&](ggml_type type, std::array<int64_t, 4> ne, std::array<int, 4> nr, bool perm1 = false, bool src_overlap = false) {
         for (auto op : {ggml_add, ggml_sub, ggml_mul, ggml_div}) {
@@ -8161,6 +8530,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Vulkan's minimum X workgroup limit is 65535: cover both sides and multiple row strides.
+    for (int64_t rows : {64800, 65535, 65536, 67200, 142800}) {
+        for (bool multiply : {false, true}) {
+            test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {32, rows, 1, 1}, false, 1e-6f, false, multiply));
+        }
+    }
+    for (bool multiply : {false, true}) {
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {33, 65536, 2, 2}, false, 1e-6f, false, multiply));
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 131072, 2, 2}, true, 1e-6f, false, multiply));
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {32, 65536, 1, 1}, false, 1e-6f, true, multiply));
+    }
+
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {33, 65536, 2, 2}, 1e-6f, false));
+    test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {16, 21846, 1, 1}, 1e-6f, true));
+
+    for (int64_t width : {64, 1025, 2048}) {
+        for (int64_t rows : {1, 31}) {
+            for (int protect : {0, 1, 2}) {
+                test_cases.emplace_back(new test_rms_norm_mul_vector({width, rows, 1, 1}, false, protect));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_rms_norm_mul_vector({4096, 5, 3, 2}, true));
+
     // in-place tests
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
 
@@ -8229,6 +8622,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
+    for (int64_t tokens : {1, 2, 3, 4, 16, 257}) {
+        test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 256, 1, tokens, 2));
+    }
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 32, 4)); // Mamba-2
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 256, 64,  8, 2, 32, 4)); // Falcon-H1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 128, 4, 4, 16, 2, true)); // x/B/C overlap
@@ -8562,6 +8958,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_trunc     (type, {1024, 1024, 1, 1}));
     }
 
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 13088, 1, 640, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_tail(GGML_TYPE_Q8_0, GGML_TYPE_F32, 13088, 1, 640, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, 4, 4352, {1, 1}, {1, 1}));
+    // F16 weights intentionally use an F16 RHS in the CPU reference. Values
+    // above 65504 are invalid for that path; test wide F32 staging only where
+    // the reference preserves the RHS range. Regular F16 cases remain above.
+    for (auto type : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 8, 44, 32,
+            {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, true));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 2, 1, 1024, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 2, 3, 1024, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 5, 4, 33, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 1, 1}, 0));
+    test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 1, 1}, 10));
     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 1, 1}, 5));
     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 3, 1}, 5));
     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 3, 2}, 5));
@@ -8710,8 +9121,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int v : { 0, 1, 2, 3 }) {
         for (int dim : { 0, 1, 2, 3, }) {
             test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {11, 12, 13, 14}, 7, dim, v));
+            test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {11, 12, 13, 14}, 7, dim, v));
             test_cases.emplace_back(new test_concat(GGML_TYPE_I32, {11, 12, 13, 14}, 7, dim, v));
         }
+    }
+
+    for (int v : {0, 1}) {
+        const std::array<int64_t, 4> shape = {3, 5, 2, 1};
+        for (int dim = 0; dim < 4; ++dim) {
+            test_cases.emplace_back(new test_concat(GGML_TYPE_F16, shape, shape[dim], dim, v, true));
+        }
+    }
+
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32}) {
+        test_cases.emplace_back(new test_concat(type, {3, 1, 1, 1}, 2, 0));
+        test_cases.emplace_back(new test_concat(type, {1, 1, 1, 1}, 2, 0));
     }
 
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
@@ -8728,6 +9152,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2047, 2, 1, 3}, order));
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2048, 2, 1, 3}, order));
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2049, 2, 1, 3}, order));
+        for (int ncols : {4096, 4097, 32768}) {
+            test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {ncols, 1, 1, 1}, order));
+            test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {ncols, 2, 1, 3}, order));
+        }
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2, 8, 8192, 1}, order)); // bailingmoe2 (group selection)
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2048, 512, 1, 1}, order)); // test CUDA dispatching to radix sort for nrows > = 1 in graph mode
     }
@@ -8780,6 +9208,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, {11, 5, 6, 3}, {0, 3, 2, 1}));
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, {11, 5, 6, 3}, {0, 1, 3, 2}));
     test_cases.emplace_back(new test_mean());
+    test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 3, 65537, 1, 1 }));
     test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 33, 1, 1, 1 }));
     test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 33, 256, 1, 1 }));
     test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 32769, 1, 1, 1 }));
@@ -8791,6 +9220,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, { 33, 256, 1, 1 }));
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, { 33, 256, 1, 1 }, { 1, 0, 2, 3 })); // sum dst not-contiguous
     test_cases.emplace_back(new test_sum_rows());
+    test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 3, 65537, 1, 1 }));
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 11, 5, 6, 3 }, true, false));
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 11, 5, 6, 3 }, false, true));
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 11, 5, 6, 3 }, true, true));
@@ -8802,6 +9232,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 33, 256, 1, 1 }));
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {64, 64, 320, 1}));
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {9, 9, 1280, 1}));
+    for (const auto & shape : std::vector<std::pair<std::array<int64_t, 4>, int>>{
+             {{3, 5, 7, 2}, 3}, {{5, 3, 9, 3}, 4}, {{17, 9, 8, 2}, 1},
+             {{17, 9, 8, 2}, 8}, {{1, 1, 4, 2}, 4}, {{129, 3, 4, 1}, 2}, {{128, 5, 64, 1}, 64}}) {
+        for (bool view : {false, true}) for (bool inplace : {false, true}) {
+            test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, shape.first, shape.second, 1e-5f, view, inplace));
+        }
+    }
     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}));
     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {9, 9, 1280, 1}));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 1, 1}, {256, 16, 1, 1}, -1));
@@ -8814,6 +9251,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {33, 17, 2, 1}, 4, 3, true)); // circular
     test_cases.emplace_back(new test_pad_ext());
     test_cases.emplace_back(new test_pad_reflect_1d());
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {7, 3, 1, 1}, 0, 6));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {7, 3, 1, 1}, 6, 0));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {7, 3, 1, 1}, 6, 6));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 384, 4, 1}));
     test_cases.emplace_back(new test_roll());
     test_cases.emplace_back(new test_arange());
@@ -9066,6 +9506,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (ggml_op_pool pool : {GGML_OP_POOL_AVG, GGML_OP_POOL_MAX}) {
+            test_cases.emplace_back(new test_pool2d(pool, type, {8192, 128, 16, 1}, 2, 2, 2, 2, 0, 0));
+        }
+        test_cases.emplace_back(new test_conv_transpose_2d({512, 8, 64, 1}, {2, 2, 32, 64}, 2, type));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 128, 512, 1024, {1, 1}, {1, 1}));
+
+    for (ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_im2col_3d(
+            GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {514, 514, 3, 3}, {3, 3, 3, 192},
+            3, 1, 1, 1, 0, 0, 0, 1, 1, 1));
+        test_cases.emplace_back(new test_im2col_3d(
+            GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {66, 66, 3, 64}, {3, 3, 3, 4096},
+            64, 1, 1, 1, 0, 0, 0, 1, 1, 1));
+        test_cases.emplace_back(new test_im2col_3d(
+            GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {35, 21, 9, 8}, {3, 2, 3, 32},
+            4, 1, 1, 1, 1, 0, 1, 1, 1, 1));
+        test_cases.emplace_back(new test_im2col_3d(
+            GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {7, 5, 3, 2}, {1, 1, 1, 2},
+            1, 1, 1, 1, 0, 0, 0, 1, 1, 1));
+        // The same output volume as the large 3D case, for throughput comparison.
+        test_cases.emplace_back(new test_im2col(
+            GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {514, 514, 9, 1}, {3, 3, 9, 64},
+            1, 1, 0, 0, 1, 1, true));
+    }
+
     // Conv2d: K=CRS=NPQ=4096 matmul performance
     uint32_t                        iwh_idx  = 0;
     uint32_t                        kwh_idx  = 1;
@@ -9300,6 +9767,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {200000, 1,  1, 1}));
     test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {200000, 16, 1, 1}));
 
+    // Independent perf cases using upsampling layer shapes from the Drama 3 audio codec decoder.
+    test_cases.emplace_back(new test_conv_transpose_1d({16,   1536, 1, 1}, {16, 768, 1536, 1}, 8, 0, 1));
+    test_cases.emplace_back(new test_conv_transpose_1d({128,  768,  1, 1}, {16, 384, 768,  1}, 8, 0, 1));
+    test_cases.emplace_back(new test_conv_transpose_1d({1024, 384,  1, 1}, {8,  192, 384,  1}, 4, 0, 1));
+    test_cases.emplace_back(new test_conv_transpose_1d({4096, 192,  1, 1}, {4,  96,  192,  1}, 2, 0, 1));
+
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2, 1, 1, 1}, 1));
     for (auto k : {1, 10, 40, 400}) {
         for (auto nrows : {1, 16}) {
@@ -9347,6 +9820,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 512, 1));  // 4h PP-512
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
+
+    // Compare identical layouts with the ordinary and opt-in CUDA copy paths.
+    for (bool tiled : {false, true}) {
+        test_cases.emplace_back(new test_cont_tiled({129, 257, 3, 2}, {1, 0, 2, 3}, 0, tiled));
+        test_cases.emplace_back(new test_cont_tiled({128, 257, 65, 3}, {1, 2, 0, 3}, 0, tiled));
+        test_cases.emplace_back(new test_cont_tiled({140, 7, 5, 3}, {0, 2, 1, 3}, 4, tiled));
+    }
 
     return test_cases;
 }
@@ -9415,8 +9895,876 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_from_file(const c
     return test_cases;
 }
 
+struct test_gfx1151_v1_mul_mat_precision : public test_mul_mat {
+    const bool strict_f32;
+    const bool large_f32_range;
+
+    test_gfx1151_v1_mul_mat_precision(ggml_type type_a, int64_t m, int64_t n, int64_t k, bool strict_f32,
+                                   bool large_f32_range = false, int64_t k_v = 0,
+                                   std::array<int64_t, 2> bs = {1, 1})
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, bs, {1, 1}, {0, 1, 2, 3}, k_v, 1),
+          strict_f32(strict_f32), large_f32_range(large_f32_range) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + (strict_f32 ? ",prec=f32" : ",prec=def") +
+               (large_f32_range ? ",input_range=large_f32" : "");
+    }
+
+    double max_nmse_err() override {
+        return strict_f32 ? 1e-10 : test_mul_mat::max_nmse_err();
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx);
+        if (strict_f32) {
+            // Exercise the precision guard independently of any backend-specific lowering.
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->op == GGML_OP_MUL_MAT) {
+                    ggml_mul_mat_set_prec(t, GGML_PREC_F32);
+                }
+            }
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (!large_f32_range) {
+            test_mul_mat::initialize_tensors(ctx);
+            return;
+        }
+        ggml_tensor * a = ggml_get_tensor(ctx, "a");
+        ggml_tensor * b = ggml_get_tensor(ctx, "b");
+        a = a->view_src ? a->view_src : a;
+        b = b->view_src ? b->view_src : b;
+        // F32 x F32: A~100000, B~1e-5. Mixed inputs keep the large range in F32 B,
+        // so F16 A stays representable while an unintended F16 activation cast overflows.
+        const bool large_a = type_a == GGML_TYPE_F32;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue; // Do not overwrite a ranged leaf through its view.
+            }
+            if (t == a) {
+                init_tensor_uniform(t, large_a ? 90000.0f : 9e-6f, large_a ? 110000.0f : 11e-6f);
+            } else if (t == b) {
+                init_tensor_uniform(t, large_a ? 9e-6f : 90000.0f, large_a ? 11e-6f : 110000.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+
+static std::vector<std::unique_ptr<test_case>> make_test_cases_gfx1151_v1() {
+    std::vector<std::unique_ptr<test_case>> cases;
+    const std::array<int64_t, 2> one = {1, 1};
+    for (bool strict : {false, true}) {
+        for (const auto & shape : std::vector<std::array<int64_t, 3>>{
+                {72, 72, 128}, {128, 192, 128}, {384, 640, 160},
+                {257, 449, 256}, {512, 512, 128}, {128, 813, 813}}) {
+            for (const auto & batch : std::vector<std::array<int64_t, 2>>{{16, 2}, {7, 3}}) {
+                cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(
+                    GGML_TYPE_F32, shape[0], shape[1], shape[2], strict, false, 0, batch));
+            }
+        }
+        cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(
+            GGML_TYPE_F32, 384, 640, 160, strict, true, 0, {16, 2}));
+        cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(
+            GGML_TYPE_F32, 384, 640, 160, strict, false, 176, {16, 2}));
+    }
+    cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 384, 640, 160,
+                                       std::array<int64_t, 2>{16, 2}, one,
+                                       std::array<int64_t, 4>{0, 2, 1, 3}));
+    cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 384, 640, 160,
+                                       std::array<int64_t, 2>{8, 2}, std::array<int64_t, 2>{2, 1}));
+    for (bool strict : {false, true}) {
+        for (const auto & shape : std::vector<std::array<int64_t, 3>>{
+                {63, 127, 255}, {128, 768, 256}, {128, 768, 5461}, {128, 768, 5462},
+                {128, 8192, 1792}, {256, 1024, 3584}, {512, 128, 1536},
+                {129, 769, 5376}, {193, 1024, 4096}, {2080, 768, 768}}) {
+            cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(
+                GGML_TYPE_F32, shape[0], shape[1], shape[2], strict));
+        }
+        cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(
+            GGML_TYPE_F32, 128, 768, 256, strict, true));
+        cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(
+            GGML_TYPE_F32, 128, 768, 256, strict, false, 288));
+    }
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 129, 769, 256, one, one));
+    }
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (const auto & shape : std::vector<std::array<int64_t, 3>>{
+                {129, 1, 256}, {2048, 1, 2048}, {2048, 2, 2048},
+                {6144, 2, 2048}, {2048, 8, 6144}, {129, 9, 256},
+                {129, 32, 256}, {2048, 64, 2048}, {2048, 256, 2048}}) {
+            cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,
+                shape[0], shape[1], shape[2], one, one));
+        }
+        cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(type, 129, 64, 256, false, false, 288));
+        cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(type, 2048, 64, 2048, false, false, 2080));
+        cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(type, 2048, 256, 2048, false, false, 2080));
+        cases.emplace_back(new test_gfx1151_v1_mul_mat_precision(type, 129, 64, 256, false, false, 289));
+    }
+    cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 768, 256,
+                                       std::array<int64_t, 2>{2, 1}, one));
+    cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 768, 256,
+                                       std::array<int64_t, 2>{2, 3}, one,
+                                       std::array<int64_t, 4>{0, 3, 2, 1}));
+    for (int64_t width : {64, 128, 256, 1024, 3072}) {
+        for (int64_t rows : {1, 16, 147}) {
+            cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32,
+                std::array<int64_t, 4>{width, rows, 4, 1}, std::array<int64_t, 4>{0, 2, 1, 3}));
+            cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32,
+                std::array<int64_t, 4>{width, rows, 4, 1}, std::array<int64_t, 4>{0, 0, 0, 0},
+                std::array<int64_t, 4>{0, 2, 1, 3}));
+        }
+    }
+    cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32,
+        std::array<int64_t, 4>{64, 32769, 2, 1}, std::array<int64_t, 4>{0, 2, 1, 3}));
+    cases.emplace_back(new test_cont(GGML_TYPE_F32, {128, 2, 4, 1}, true));
+    cases.emplace_back(new test_cont(GGML_TYPE_F32, {128, 5, 4, 1}, true));
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (int64_t width : {17, 129, 1200}) {
+            cases.emplace_back(new test_im2col(GGML_TYPE_F32, type, type,
+                std::array<int64_t, 4>{width, 1024, 2, 1}, std::array<int64_t, 4>{7, 1024, 1, 1},
+                1, 0, 3, 0, 1, 0, false));
+        }
+    }
+    // F32/F16 outputs have an independent CPU implementation in the existing harness.
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (int64_t width : {32, 129, 1365, 1366, 2048, 8193}) {
+            const int dilation = width == 8193 ? 2 : 1;
+            cases.emplace_back(new test_im2col(GGML_TYPE_F32, type, type,
+                std::array<int64_t, 4>{width, 64, 2, 1}, std::array<int64_t, 4>{3, 64, 1, 1},
+                1, 0, dilation, 0, dilation, 0, false));
+            cases.emplace_back(new test_im2col(GGML_TYPE_F32, type, type,
+                std::array<int64_t, 4>{width, 128, 1, 1}, std::array<int64_t, 4>{7, 128, 1, 1},
+                2, 0, 3, 0, 1, 0, false));
+        }
+    }
+    return cases;
+}
+
+// Temporal depthwise convolution pads/strides time only, matching audio modules.
+struct test_optimized_temporal_dw : test_conv_2d_dw {
+    using test_conv_2d_dw::test_conv_2d_dw;
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_input.data());
+        auto * w = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_kernel.data());
+        return ggml_conv_2d_dw_direct(ctx, w, x, stride, 1, padding, 0, dilation, 1);
+    }
+};
+
+template<class Base> struct test_optimized_native_rounding : Base {
+    using Base::Base;
+    double max_nmse_err() override { return 0; }
+    double err(const float * a, const float * b, size_t n) override {
+        return std::memcmp(a, b, n * sizeof(float)) == 0 ? 0 : 1;
+    }
+    std::string vars() override { return Base::vars() + ",native_rounding=exact"; }
+};
+
+struct test_optimized_norm_range : test_group_norm {
+    using test_group_norm::test_group_norm;
+    std::string vars() override { return test_group_norm::vars() + ",input_range=near_constant"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_group_norm::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "a"), 1023.997f, 1024.003f);
+    }
+};
+
+struct test_optimized_norm_first_use : test_norm_mul_add {
+    explicit test_optimized_norm_first_use(int protect = 0)
+        : test_norm_mul_add(GGML_TYPE_F32, {1024, 1, 1, 1}, 1e-5f, false, protect) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * input = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        auto * weight = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        auto * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_param(input); ggml_set_param(weight); ggml_set_param(bias);
+        auto * norm = ggml_norm(ctx, input, eps);
+        if (protect) ggml_set_output(norm);
+        return ggml_add(ctx, ggml_mul(ctx, norm, weight), bias);
+    }
+    std::string vars() override { return test_norm_mul_add::vars() + ",parameters=first_use"; }
+};
+
+struct test_optimized_norm_alias : test_norm_mul_add {
+    test_optimized_norm_alias() : test_norm_mul_add(GGML_TYPE_F32, {1024, 1, 1, 1}) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * out = test_norm_mul_add::build_graph(ctx);
+        return ggml_add_inplace(ctx, out->src[1], out->src[0]);
+    }
+    std::string vars() override { return test_norm_mul_add::vars() + ",alias=bias"; }
+};
+
+struct test_optimized_snake : test_snake_fuse {
+    ggml_tensor * protected_sine = nullptr;
+    ggml_tensor * result = nullptr;
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return protected_sine ? std::vector<ggml_tensor *>{protected_sine, result} : std::vector<ggml_tensor *>{result};
+    }
+    ggml_op scale_op;
+    int protect, alias, parameter_width;
+    test_optimized_snake(std::array<int64_t, 4> shape, ggml_op scale_op = GGML_OP_DIV,
+                     int protect = 0, int alias = 0, int parameter_width = 1)
+        : test_snake_fuse(GGML_TYPE_F32, shape), scale_op(scale_op), protect(protect),
+          alias(alias), parameter_width(parameter_width) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
+        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, alias == 2 ? ne[0] : parameter_width, ne[1]);
+        ggml_set_name(x, "x"); ggml_set_name(a, "a");
+        ggml_set_param(x); ggml_set_param(a);
+        auto * ax = ggml_mul(ctx, x, a);
+        auto * sine = ggml_sin(ctx, ax);
+        protected_sine = protect ? sine : nullptr;
+        if (protect) ggml_set_output(sine);
+        auto * square = scale_op == GGML_OP_DIV ? ggml_mul(ctx, sine, sine) : ggml_sqr(ctx, sine);
+        ggml_tensor * fraction;
+        if (scale_op == GGML_OP_DIV) fraction = ggml_div(ctx, square, a);
+        else {
+            auto * inverse = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, ne[1]);
+            ggml_set_name(inverse, "inv_b");
+            fraction = ggml_mul(ctx, square, inverse);
+        }
+        result = alias ? ggml_add_inplace(ctx, alias == 2 ? a : x, fraction) : ggml_add(ctx, x, fraction);
+        return result;
+    }
+    std::string vars() override {
+        return test_snake_fuse::vars() + ",scale=" + ggml_op_name(scale_op) + "," + VARS_TO_STR3(protect, alias, parameter_width);
+    }
+};
+
+struct test_snake_sine_boundary : test_optimized_snake {
+    using test_optimized_snake::test_optimized_snake;
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_optimized_snake::initialize_tensors(ctx);
+        // Unit alpha makes these the exact sine arguments. Exercise mixed lanes,
+        // all-vector and all-scalar groups, then a partial vector.
+        const float below = std::nextafter(0.75f, 0.f);
+        const float above = std::nextafter(0.75f, 1.f);
+        const float inputs[] = {
+            below, 0.75f, above, -below, -0.75f, -above, 0.5f, -3.f,
+            0.f, -0.f, 0.125f, -0.125f, 0.25f, -0.25f, below, -below,
+            1.f, -1.f, 3.f, -3.f, 32.f, -32.f, 100.f, -100.f,
+            -below, above, -0.75f,
+        };
+        for (const char * name : {"a", "inv_b"}) {
+            if (auto * t = ggml_get_tensor(ctx, name)) init_tensor_uniform(t, 1.f, 1.f);
+        }
+        auto * x = ggml_get_tensor(ctx, "x");
+        for (size_t offset = 0; offset < ggml_nbytes(x); offset += sizeof(inputs))
+            ggml_backend_tensor_set(x, inputs, offset, std::min(sizeof(inputs), ggml_nbytes(x) - offset));
+    }
+};
+
+struct test_optimized_unary : test_unary {
+    bool inplace;
+    float range;
+    test_optimized_unary(ggml_unary_op op, std::array<int64_t, 4> shape, int view = 0, bool inplace = false, float range = 150.f)
+        : test_unary(op, GGML_TYPE_F32, shape, view), inplace(inplace), range(range) {}
+    std::string vars() override { return test_unary::vars() + "," + VARS_TO_STR2(inplace, range); }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) init_tensor_uniform(t, -range, range);
+        const float tiny = std::numeric_limits<float>::denorm_min();
+        const float values[] = {0.f, -0.f, tiny, -tiny, 1e-4f, -1e-4f, 0.5f, -0.5f, 9.f, -9.f, 88.f, -88.f, 104.f, -104.f};
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "a"), values, 0, sizeof(values));
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * out = test_unary::build_graph(ctx);
+        return inplace ? ggml_unary_inplace(ctx, out->src[0], op) : out;
+    }
+};
+
+struct test_optimized_matmul_acc : test_case {
+    int64_t m, n, k, k2;
+    bool alias;
+    test_optimized_matmul_acc(int64_t m, int64_t n, int64_t k, int64_t k2 = 0, bool alias = false)
+        : m(m), n(n), k(k), k2(k2 ? k2 : k), alias(alias) {}
+    std::string vars() override { return VARS_TO_STR5(m, n, k, k2, alias); }
+    bool run_whole_graph() override { return true; }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t))
+            init_tensor_uniform(t, alias ? -0.01f : -10.f, alias ? 0.01f : 10.f);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        auto * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k2, m);
+        auto * d = k2 == k ? b : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k2, n);
+        auto * out = ggml_mul_mat(ctx, a, b);
+        if (alias) return ggml_mul_mat_acc(ctx, c, out, out);
+        out = ggml_mul_mat_acc(ctx, c, d, out);
+        return ggml_mul_mat_acc(ctx, a, b, out);
+    }
+};
+
+// Fixed-capacity KV caches use a shorter causal prefix during prefill.
+struct test_optimized_prefill_attention : test_flash_attn_ext {
+    int past;
+    bool masked_nan;
+    test_optimized_prefill_attention(int width, int queries, int capacity, int past,
+                                     std::array<int64_t, 2> groups = {1, 1}, bool masked_nan = false)
+        : test_flash_attn_ext(width, width, 8, groups, capacity, queries), past(past), masked_nan(masked_nan) {}
+    std::string vars() override { return test_flash_attn_ext::vars() + "," + VARS_TO_STR2(past, masked_nan); }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        auto * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> values(ggml_nelements(m));
+        for (int64_t row = 0; row < ggml_nrows(m); ++row)
+            for (int64_t key = 0; key < kv; ++key)
+                values[row * kv + key] = ggml_fp32_to_fp16(key <= past + row % nb && !(masked_nan && key == past / 2) ? 0.f : -INFINITY);
+        ggml_backend_tensor_set(m, values.data(), 0, values.size() * sizeof(values[0]));
+        if (masked_nan) for (const char * name : {"k", "v"}) {
+            auto * t = ggml_get_tensor(ctx, name);
+            std::vector<ggml_fp16_t> row(t->ne[0], ggml_fp32_to_fp16(NAN));
+            for (int64_t batch = 0; batch < t->ne[3]; ++batch)
+                for (int64_t head = 0; head < t->ne[2]; ++head)
+                    ggml_backend_tensor_set(t, row.data(), batch * t->nb[3] + head * t->nb[2] + past / 2 * t->nb[1],
+                        row.size() * sizeof(row[0]));
+        }
+    }
+};
+
+template<class Base> struct test_optimized_probe : Base {
+    bool optimized;
+    template<class... Args> test_optimized_probe(bool optimized, Args &&... args)
+        : Base(std::forward<Args>(args)...), optimized(optimized) {}
+    ggml_op execution_probe_op() const override {
+        if constexpr (std::is_same_v<Base, test_bias_unary>) return GGML_OP_UNARY;
+        if constexpr (std::is_same_v<Base, test_bin_bcast>) return GGML_OP_ADD;
+        if constexpr (std::is_same_v<Base, test_optimized_matmul_acc>) return GGML_OP_MUL_MAT_ACC;
+        if constexpr (std::is_base_of_v<test_unary, Base>) return GGML_OP_UNARY;
+        if constexpr (std::is_base_of_v<test_flash_attn_ext, Base>) return GGML_OP_FLASH_ATTN_EXT;
+        if constexpr (std::is_base_of_v<test_snake_fuse, Base>) return GGML_OP_SNAKE_1D;
+        if constexpr (std::is_base_of_v<test_mul_mat, Base>) return GGML_OP_MUL_MAT;
+        if constexpr (std::is_base_of_v<test_dup, Base>) return GGML_OP_DUP;
+        if constexpr (std::is_base_of_v<test_cpy, Base>) return GGML_OP_CPY;
+        if constexpr (std::is_base_of_v<test_cont, Base>) return GGML_OP_CONT;
+        if constexpr (std::is_base_of_v<test_concat, Base>) return GGML_OP_CONCAT;
+        if constexpr (std::is_base_of_v<test_im2col, Base>) return GGML_OP_IM2COL;
+        if constexpr (std::is_base_of_v<test_norm_mul_add, Base>) return GGML_OP_AFFINE;
+        if constexpr (std::is_base_of_v<test_conv_2d_dw, Base>) return GGML_OP_CONV_2D_DW;
+        if constexpr (std::is_base_of_v<test_conv_2d, Base>) return GGML_OP_CONV_2D;
+        if constexpr (std::is_base_of_v<test_conv_transpose_1d, Base>) return GGML_OP_CONV_TRANSPOSE_1D;
+        if constexpr (std::is_base_of_v<test_group_norm, Base>) return GGML_OP_GROUP_NORM;
+        if constexpr (std::is_base_of_v<test_norm, Base>) return GGML_OP_NORM;
+        if constexpr (std::is_base_of_v<test_rms_norm, Base> || std::is_same_v<Base, test_rms_norm_mul_vector>) return GGML_OP_RMS_NORM;
+        return GGML_OP_NONE;
+    }
+    std::string vars() override {
+        return Base::vars() + (optimized ? ",expected_impl=optimized_v1" : ",expected_impl=default");
+    }
+    double max_nmse_err() override {
+        if constexpr (std::is_same_v<Base, test_dup> || std::is_same_v<Base, test_cpy> || std::is_same_v<Base, test_cont> || std::is_same_v<Base, test_concat> || std::is_same_v<Base, test_im2col>) return 0;
+        if constexpr (std::is_base_of_v<test_unary, Base>) return 1e-12;
+        if constexpr (std::is_base_of_v<test_flash_attn_ext, Base>) return Base::max_nmse_err();
+        if constexpr (std::is_base_of_v<test_snake_fuse, Base>) return 0;
+        return std::min(1e-8, Base::max_nmse_err());
+    }
+};
+
+static std::vector<std::unique_ptr<test_case>> make_test_cases_optimized_v1(bool bavx512_isa, bool vnni_isa, bool avx512_isa, bool vector_math) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    constexpr bool apple_arm64 = true;
+#else
+    constexpr bool apple_arm64 = false;
+#endif
+    using dims = std::array<int64_t, 4>;
+    const std::array<int64_t, 2> one{1, 1};
+    std::vector<std::unique_ptr<test_case>> cases;
+    for (auto shape : {std::array<int64_t, 4>{64, 16, 256, 128}, {64, 64, 2048, 256},
+                       {128, 16, 512, 128}, {128, 32, 257, 128}})
+        cases.emplace_back(new test_optimized_probe<test_optimized_prefill_attention>(avx512_isa,
+            shape[0], shape[1], shape[2], shape[3]));
+    cases.emplace_back(new test_optimized_probe<test_optimized_prefill_attention>(avx512_isa,
+        64, 16, 4096, 4095));
+    cases.emplace_back(new test_optimized_probe<test_optimized_prefill_attention>(false,
+        64, 16, 4097, 128));
+    cases.emplace_back(new test_optimized_probe<test_optimized_prefill_attention>(avx512_isa,
+        64, 16, 256, 128, one, true));
+    // Dense contexts, GQA/batching, an entirely masked row and strided heads.
+    for (auto shape : {std::array<int64_t, 4>{64, 64, 2048, 2047}, {128, 32, 1024, 1023},
+                       {64, 16, 257, 256}, {64, 8, 96, -1}})
+        cases.emplace_back(new test_optimized_probe<test_optimized_prefill_attention>(avx512_isa,
+            shape[0], shape[1], shape[2], shape[3]));
+    cases.emplace_back(new test_optimized_probe<test_optimized_prefill_attention>(avx512_isa,
+        64, 17, 257, 128, std::array<int64_t, 2>{2, 2}));
+    cases.emplace_back(new test_optimized_probe<test_flash_attn_ext>(avx512_isa,
+        64, 64, 8, one, 257, 17, true, false, 0.f, 0.f, GGML_PREC_F32,
+        GGML_TYPE_F16, GGML_TYPE_F16, std::array<int32_t, 4>{0, 2, 1, 3}));
+    for (int queries : {1, 4, 128})
+        cases.emplace_back(new test_optimized_probe<test_flash_attn_ext>(false,
+            64, 64, 8, one, 96, queries));
+    cases.emplace_back(new test_optimized_probe<test_flash_attn_ext>(false,
+        96, 96, 8, one, 96, 16));
+    cases.emplace_back(new test_optimized_probe<test_flash_attn_ext>(false,
+        64, 64, 8, one, 96, 16, true, true));
+    cases.emplace_back(new test_optimized_probe<test_flash_attn_ext>(false,
+        64, 64, 8, one, 96, 16, true, false, 8.f));
+    cases.emplace_back(new test_optimized_probe<test_flash_attn_ext>(false,
+        64, 64, 8, one, 96, 16, true, false, 0.f, 16.f));
+    cases.emplace_back(new test_optimized_probe<test_flash_attn_ext>(avx512_isa,
+        64, 64, 8, one, 96, 16, false));
+    cases.emplace_back(new test_optimized_probe<test_bin_bcast>(!apple_arm64,
+        ggml_add_inplace, GGML_TYPE_F32, dims{32, 1920, 1, 1}, std::array<int, 4>{1, 1, 1, 1}));
+    for (auto shape : {dims{512, 2, 1, 1}, {1280, 64, 1, 1}, {32, 1920, 1, 1}})
+        cases.emplace_back(new test_optimized_probe<test_bin_bcast>(!apple_arm64 && shape[0] <= 256 && shape[1] >= 32,
+            ggml_add, GGML_TYPE_F32, shape, std::array<int, 4>{1, 1, 1, 1}));
+    cases.emplace_back(new test_optimized_probe<test_optimized_matmul_acc>(!apple_arm64, 128, 64, 256));
+    cases.emplace_back(new test_optimized_probe<test_optimized_matmul_acc>(!apple_arm64, 64, 128, 32));
+    cases.emplace_back(new test_optimized_probe<test_optimized_matmul_acc>(false, 17, 7, 31));
+    cases.emplace_back(new test_optimized_probe<test_optimized_matmul_acc>(!apple_arm64, 64, 64, 64, 128));
+    cases.emplace_back(new test_optimized_probe<test_optimized_matmul_acc>(false, 32, 32, 32, 32, true));
+    for (auto op : {GGML_UNARY_OP_TANH, GGML_UNARY_OP_SIGMOID}) {
+        cases.emplace_back(new test_optimized_probe<test_optimized_unary>(vector_math, op, dims{128, 128, 1, 1}));
+        cases.emplace_back(new test_optimized_probe<test_optimized_unary>(vector_math, op, dims{257, 7, 2, 3}, 0, true));
+        cases.emplace_back(new test_optimized_probe<test_optimized_unary>(vector_math, op, dims{513, 1, 1, 1}));
+        cases.emplace_back(new test_optimized_probe<test_optimized_unary>(vector_math, op, dims{1024, 17, 1, 1}, 0, false, 5.f));
+        cases.emplace_back(new test_optimized_probe<test_optimized_unary>(false, op, dims{255, 1, 1, 1}));
+        cases.emplace_back(new test_optimized_probe<test_optimized_unary>(vector_math, op, dims{128, 7, 1, 1}, 1));
+        cases.emplace_back(new test_optimized_probe<test_unary>(false, op, GGML_TYPE_F16, dims{128, 16, 1, 1}));
+    }
+    // Out-of-place repeated evaluation retains the measured FFN input range.
+    for (int rows : {2, 4})
+        cases.emplace_back(new test_optimized_probe<test_optimized_unary>(
+            vector_math, GGML_UNARY_OP_GELU, dims{2048, rows, 1, 1}, 0, false, 4.f));
+    for (auto shape : {dims{2048, 2, 1, 1}, dims{1025, 4, 1, 1}, dims{2048, 5, 1, 1}})
+        cases.emplace_back(new test_optimized_probe<test_optimized_unary>(
+            vector_math && shape[1] <= 4, GGML_UNARY_OP_GELU, shape, 0, true));
+    // Seven values stay scalar, eight fill one vector, 27 include a three-value tail.
+    for (int width : {7, 8, 27})
+        cases.emplace_back(new test_optimized_probe<test_snake_sine_boundary>(true, dims{1, width, 128, 1}, GGML_OP_MUL));
+    cases.emplace_back(new test_optimized_probe<test_snake_sine_boundary>(true, dims{27, 32, 1, 1}, GGML_OP_DIV));
+    // Channels-last activation, vector tail and a second batch.
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(true, dims{1, 32, 1920, 1}, GGML_OP_MUL));
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(true, dims{1, 67, 97, 2}, GGML_OP_DIV));
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(true, dims{8192, 64, 1, 1}));
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(true, dims{4096, 32, 1, 1}, GGML_OP_MUL));
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(true, dims{131, 7, 2, 3}));
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(true, dims{513, 1, 1, 1}));
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(true, dims{257, 7, 1, 1}, GGML_OP_DIV, 0, 1));
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(true, dims{257, 7, 1, 1}, GGML_OP_DIV, 0, 2));
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(false, dims{131, 7, 1, 1}, GGML_OP_DIV, 1));
+    cases.emplace_back(new test_optimized_probe<test_optimized_snake>(true, dims{512, 7, 1, 1}, GGML_OP_DIV, 0, 0, 4));
+    // Contiguous input copied into permuted output, including reshaped row copies.
+    cases.emplace_back(new test_optimized_probe<test_cpy>(true, GGML_TYPE_F32, GGML_TYPE_F32,
+        dims{128, 1024, 20, 1}, dims{0, 0, 0, 0}, dims{1, 0, 2, 3}));
+    cases.emplace_back(new test_optimized_probe<test_cpy>(true, GGML_TYPE_F32, GGML_TYPE_F32,
+        dims{128, 17, 20, 1}, dims{0, 0, 0, 0}, dims{0, 2, 1, 3}));
+    cases.emplace_back(new test_optimized_probe<test_cpy>(true, GGML_TYPE_F16, GGML_TYPE_F16,
+        dims{131, 33, 4, 2}, dims{0, 0, 0, 0}, dims{1, 0, 2, 3}));
+    cases.emplace_back(new test_optimized_probe<test_cpy>(true, GGML_TYPE_I32, GGML_TYPE_I32,
+        dims{65, 129, 3, 1}, dims{0, 0, 0, 0}, dims{1, 0, 2, 3}));
+    cases.emplace_back(new test_optimized_probe<test_cpy>(false, GGML_TYPE_F32, GGML_TYPE_F32,
+        dims{65, 33, 4, 2}, dims{1, 0, 2, 3}, dims{0, 2, 1, 3}));
+    // PL-BERT projections/FFN, recurrent gates and codec pointwise projections.
+    for (const auto shape : {std::array<int64_t, 3>{768, 128, 768}, {2048, 128, 768},
+                             {512, 1, 128}, {512, 96, 128}, {132, 259, 264}, {64, 2048, 32}})
+        cases.emplace_back(new test_optimized_probe<test_mul_mat>(!apple_arm64, GGML_TYPE_F32, GGML_TYPE_F32,
+            shape[0], shape[1], shape[2], one, one));
+    for (const auto shape : {std::array<int64_t, 3>{3840, 352, 1280}, {512, 1, 128},
+                             {132, 259, 264}, {77, 77, 64}})
+        cases.emplace_back(new test_optimized_probe<test_optimized_native_rounding<test_mul_mat>>(!apple_arm64,
+            GGML_TYPE_F32, GGML_TYPE_F32, shape[0], shape[1], shape[2], one, one));
+    cases.emplace_back(new test_optimized_probe<test_optimized_native_rounding<test_mul_mat>>(!apple_arm64,
+        GGML_TYPE_F32, GGML_TYPE_F32, 132, 31, 128, one, one, dims{0, 1, 2, 3}, int64_t(144)));
+    cases.emplace_back(new test_optimized_probe<test_optimized_native_rounding<test_mul_mat>>(!apple_arm64,
+        GGML_TYPE_F32, GGML_TYPE_F32, 64, 13, 128, one, std::array<int64_t, 2>{2, 2}));
+    // One, two and three trailing rows with a partial six-column tile, plus a tail-only product.
+    for (const auto shape : {std::array<int64_t, 3>{841, 128, 384}, {1530, 128, 512},
+                             {255, 128, 512}, {3, 7, 64}})
+        cases.emplace_back(new test_optimized_probe<test_optimized_native_rounding<test_mul_mat>>(!apple_arm64,
+            GGML_TYPE_F32, GGML_TYPE_F32, shape[0], shape[1], shape[2], one, one));
+    // Codec short-reduction panels: all channel widths, a partial column tile,
+    // broadcast batches, a strided input, and ineligible boundary controls.
+    for (const auto shape : {std::array<int64_t, 3>{16, 1920, 32}, {32, 480, 64}, {64, 120, 128},
+                             {128, 35, 256}, {32, 31, 64}, {32, 32, 257}, {31, 35, 64}})
+        cases.emplace_back(new test_optimized_probe<test_mul_mat>(!apple_arm64, GGML_TYPE_F32, GGML_TYPE_F32,
+            shape[0], shape[1], shape[2], one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(!apple_arm64, GGML_TYPE_F32, GGML_TYPE_F32,
+        64, 35, 128, one, std::array<int64_t, 2>{2, 2}, dims{0, 1, 2, 3}, int64_t(144)));
+    // Whisper large FFN dimensions, at a short encoder/decoder sequence length.
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(false, GGML_TYPE_F32, GGML_TYPE_F32,
+        5120, 64, 1280, one, one));
+    cases.emplace_back(new test_optimized_probe<test_gfx1151_v1_mul_mat_precision>(!apple_arm64,
+        GGML_TYPE_F32, 132, 31, 128, true, true));
+    // Batched attention, padded leading dimensions and SIMD tails.
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(!apple_arm64, GGML_TYPE_F32, GGML_TYPE_F32,
+        77, 77, 64, std::array<int64_t, 2>{2, 1}, std::array<int64_t, 2>{2, 1}));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(!apple_arm64, GGML_TYPE_F32, GGML_TYPE_F32,
+        132, 31, 128, one, one, dims{0, 1, 2, 3}, int64_t(144)));
+    // Quantized recurrent/decoder projections, including batched output tails.
+    for (const auto shape : {std::array<int64_t, 3>{1024, 1, 1024}, {3072, 1, 1024}, {512, 1, 512}})
+        cases.emplace_back(new test_optimized_probe<test_mul_mat>(vnni_isa, GGML_TYPE_Q8_0, GGML_TYPE_F32,
+            shape[0], shape[1], shape[2], one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(vnni_isa, GGML_TYPE_Q8_0, GGML_TYPE_F32,
+        131, 1, 128, std::array<int64_t, 2>{2, 1}, std::array<int64_t, 2>{2, 1}));
+    // Large F32 audio projections on both sides of the native-dispatch boundary.
+    for (const auto shape : {std::array<int64_t, 3>{4096, 64, 512}, {4096, 96, 512}, {4096, 128, 512},
+                            {4096, 192, 512}, {4096, 256, 512}, {2048, 128, 512}, {2048, 384, 768}})
+        cases.emplace_back(new test_optimized_probe<test_mul_mat>(!apple_arm64 && shape[1] >= 96, GGML_TYPE_F32, GGML_TYPE_F32,
+            shape[0], shape[1], shape[2], one, one));
+    // Mini backbone and flow projections, including native short-column dispatch.
+    for (int64_t depth : {128, 512, 2048})
+        for (int64_t columns : {1, 2, 4, 7, 35})
+            cases.emplace_back(new test_optimized_probe<test_mul_mat>(vnni_isa && (columns == 1 || columns >= 32),
+                GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, columns, depth, one, one));
+    // Batched Q8 encoder/flow projections, column tails and broadcast batches.
+    for (const auto shape : {std::array<int64_t, 3>{1024, 352, 1024}, {4096, 352, 1024}, {131, 37, 128}})
+        cases.emplace_back(new test_optimized_probe<test_mul_mat>(vnni_isa, GGML_TYPE_Q8_0, GGML_TYPE_F32,
+            shape[0], shape[1], shape[2], one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(vnni_isa, GGML_TYPE_Q8_0, GGML_TYPE_F32,
+        131, 35, 128, one, std::array<int64_t, 2>{2, 2}));
+    for (int64_t columns : {2, 32})
+        cases.emplace_back(new test_optimized_probe<test_mul_mat>(vnni_isa && columns >= 32, GGML_TYPE_Q8_0, GGML_TYPE_F32,
+            1024, columns, 1024, one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(vnni_isa, GGML_TYPE_Q8_0, GGML_TYPE_F32,
+        131, 37, 128, one, one, dims{0, 1, 2, 3}, int64_t(160)));
+    // A 68 MiB weight matrix complements the hot-cache probes above.
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(vnni_isa, GGML_TYPE_Q8_0, GGML_TYPE_F32,
+        16384, 1, 4096, one, one));
+    for (const auto shape : {std::array<int64_t, 3>{32, 128, 768}, {640, 64, 384}})
+        cases.emplace_back(new test_optimized_probe<test_mul_mat>(false, GGML_TYPE_F16, GGML_TYPE_F16,
+            shape[0], shape[1], shape[2], one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(false, GGML_TYPE_F16, GGML_TYPE_F16,
+        77, 33, 129, std::array<int64_t, 2>{2, 1}, std::array<int64_t, 2>{2, 1}, dims{0, 1, 2, 3}, int64_t(144)));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(false, GGML_TYPE_Q4_0, GGML_TYPE_F32,
+        128, 64, 128, one, one));
+    for (const auto shape : {std::array<int64_t, 3>{1280, 166, 1280}, {3680, 166, 1280}, {257, 97, 129}})
+        for (const auto type : {GGML_TYPE_F32, GGML_TYPE_F16})
+            cases.emplace_back(new test_optimized_probe<test_mul_mat>(avx512_isa && shape[2] % 16 != 0, GGML_TYPE_F16, type,
+                shape[0], shape[1], shape[2], one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(avx512_isa, GGML_TYPE_F16, GGML_TYPE_F32,
+        259, 113, 513, std::array<int64_t, 2>{2, 1}, std::array<int64_t, 2>{2, 1}));
+    // Native BF16 projection/FFN shapes plus padded, batched and odd-K tails.
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(bavx512_isa, GGML_TYPE_BF16, GGML_TYPE_F32,
+        5120, 1, 1280, one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(bavx512_isa, GGML_TYPE_BF16, GGML_TYPE_F32,
+        51866, 1, 1280, one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(bavx512_isa, GGML_TYPE_BF16, GGML_TYPE_F32,
+        132, 1, 129, std::array<int64_t, 2>{2, 1}, std::array<int64_t, 2>{2, 1}, dims{0, 1, 2, 3}, int64_t(144)));
+
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(bavx512_isa, GGML_TYPE_BF16, GGML_TYPE_F32,
+        1280, 1500, 1280, one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(bavx512_isa, GGML_TYPE_BF16, GGML_TYPE_F32,
+        5120, 1500, 1280, one, one));
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(bavx512_isa, GGML_TYPE_BF16, GGML_TYPE_F32,
+        132, 33, 129, std::array<int64_t, 2>{2, 1}, std::array<int64_t, 2>{2, 1}, dims{0, 1, 2, 3}, int64_t(144)));
+    cases.emplace_back(new test_optimized_probe<test_cont>(true, GGML_TYPE_F32, dims{1500, 80, 20, 1}));
+    cases.emplace_back(new test_optimized_probe<test_cont>(true, GGML_TYPE_F16, dims{1500, 80, 20, 1}));
+    cases.emplace_back(new test_optimized_probe<test_cont>(true, GGML_TYPE_BF16, dims{77, 129, 4, 2}));
+    cases.emplace_back(new test_optimized_probe<test_cont>(true, GGML_TYPE_I32, dims{77, 129, 4, 2}));
+    for (int axis = 0; axis < 4; ++axis)
+        cases.emplace_back(new test_optimized_probe<test_concat>(!apple_arm64 || axis == 1 || axis == 2, GGML_TYPE_F32,
+            dims{80, 64, 20, 2}, axis == 0 ? 17 : 3, axis, 3));
+    cases.emplace_back(new test_optimized_probe<test_concat>(!apple_arm64, GGML_TYPE_F16,
+        dims{80, 128, 20, 1}, 1, 1, 3));
+    cases.emplace_back(new test_optimized_probe<test_concat>(!apple_arm64, GGML_TYPE_I32,
+        dims{80, 64, 4, 1}, 4, 2, 0, true));
+    cases.emplace_back(new test_optimized_probe<test_conv_transpose_1d>(!apple_arm64,
+        dims{8, 512, 1, 1}, dims{8, 256, 512, 1}, 4, 0, 1, GGML_TYPE_F16));
+    cases.emplace_back(new test_optimized_probe<test_conv_transpose_1d>(!apple_arm64,
+        dims{32, 256, 1, 1}, dims{10, 128, 256, 1}, 5, 0, 1, GGML_TYPE_F16));
+    cases.emplace_back(new test_optimized_probe<test_conv_transpose_1d>(!apple_arm64,
+        dims{160, 128, 1, 1}, dims{12, 64, 128, 1}, 6, 0, 1, GGML_TYPE_F16));
+    cases.emplace_back(new test_optimized_probe<test_conv_transpose_1d>(!apple_arm64,
+        dims{33, 17, 1, 1}, dims{7, 19, 17, 1}, 3));
+    cases.emplace_back(new test_optimized_probe<test_im2col>(avx512_isa, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32,
+        dims{4096, 64, 1, 1}, dims{7, 64, 128, 1}, 1, 0, 3, 0, 1, 0, false));
+    cases.emplace_back(new test_optimized_probe<test_im2col>(avx512_isa, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32,
+        dims{47, 19, 5, 2}, dims{5, 3, 5, 9}, 2, 1, 4, 2, 2, 2, true));
+    cases.emplace_back(new test_optimized_probe<test_im2col>(avx512_isa, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+        dims{640, 128, 1, 1}, dims{3, 128, 64, 1}, 1, 0, 1, 0, 1, 0, false));
+    cases.emplace_back(new test_optimized_probe<test_im2col>(avx512_isa, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+        dims{2048, 1, 1, 1}, dims{7, 1, 64, 1}, 1, 0, 3, 0, 1, 0, false));
+    cases.emplace_back(new test_optimized_probe<test_im2col>(avx512_isa, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+        dims{129, 33, 2, 2}, dims{3, 3, 2, 64}, 2, 1, 3, 1, 3, 2, true));
+    cases.emplace_back(new test_optimized_probe<test_im2col>(avx512_isa, GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16,
+        dims{129, 17, 2, 1}, dims{5, 17, 32, 1}, 2, 0, 3, 0, 3, 0, false));
+    // Bias/activation chains, including real encoder widths and protected intermediates.
+    cases.emplace_back(new test_optimized_probe<test_bias_unary>(true, dims{3072, 352, 1, 1}, 1));
+    cases.emplace_back(new test_optimized_probe<test_bias_unary>(true, dims{259, 17, 2, 2}, 3));
+    for (int protect : {1, 2, 3})
+        cases.emplace_back(new test_optimized_probe<test_bias_unary>(false, dims{259, 17, 1, 1}, 1, protect));
+    cases.emplace_back(new test_optimized_probe<test_norm_mul_add>(!apple_arm64, GGML_TYPE_F32, dims{1024, 1, 1, 1}));
+    cases.emplace_back(new test_optimized_probe<test_norm_mul_add>(!apple_arm64, GGML_TYPE_F32, dims{1280, 1, 1, 1}, 1e-5f, true));
+    cases.emplace_back(new test_optimized_probe<test_norm_mul_add>(!apple_arm64, GGML_TYPE_F32, dims{8192, 1, 1, 1}));
+    cases.emplace_back(new test_optimized_probe<test_norm_mul_add>(false, GGML_TYPE_F32, dims{1024, 1, 1, 1}, 1e-5f, false, 1));
+    cases.emplace_back(new test_optimized_probe<test_norm_mul_add>(false, GGML_TYPE_F32, dims{1024, 1, 1, 1}, 1e-5f, false, 2));
+    cases.emplace_back(new test_optimized_probe<test_optimized_norm_alias>(!apple_arm64));
+    cases.emplace_back(new test_optimized_probe<test_optimized_norm_first_use>(!apple_arm64));
+    cases.emplace_back(new test_optimized_probe<test_optimized_norm_first_use>(false, 1));
+    // Audio frontend spatial convolutions and vocoder/ConvNeXt depthwise filters.
+    cases.emplace_back(new test_optimized_probe<test_conv_2d>(!apple_arm64, dims{259, 65, 2, 1}, dims{3, 3, 2, 64},
+        GGML_TYPE_F32, 2, 2, 1, 1));
+    cases.emplace_back(new test_optimized_probe<test_conv_2d>(!apple_arm64, dims{130, 33, 64, 1}, dims{3, 3, 64, 128},
+        GGML_TYPE_F32, 2, 2, 1, 1));
+    cases.emplace_back(new test_optimized_probe<test_conv_2d>(!apple_arm64, dims{259, 32, 2, 1}, dims{1, 1, 2, 132}));
+    cases.emplace_back(new test_optimized_probe<test_optimized_temporal_dw>(!apple_arm64, dims{259, 1, 256, 3}, dims{5, 1, 1, 256}, 1, 2));
+    cases.emplace_back(new test_optimized_probe<test_optimized_temporal_dw>(!apple_arm64, dims{2048, 1, 64, 1}, dims{7, 1, 1, 64}, 1, 9, 3));
+    cases.emplace_back(new test_optimized_probe<test_optimized_temporal_dw>(!apple_arm64, dims{259, 1, 256, 1}, dims{5, 1, 1, 256}, 2, 2));
+    cases.emplace_back(new test_optimized_probe<test_norm>(!apple_arm64, GGML_TYPE_F32, dims{768, 128, 1, 1}));
+    cases.emplace_back(new test_optimized_probe<test_rms_norm>(!apple_arm64, GGML_TYPE_F32, dims{2048, 1, 1, 1}));
+    cases.emplace_back(new test_optimized_probe<test_group_norm>(!apple_arm64, GGML_TYPE_F32, dims{259, 1, 256, 3}, 1));
+    cases.emplace_back(new test_optimized_probe<test_group_norm>(!apple_arm64, GGML_TYPE_F32, dims{2048, 1, 64, 1}, 1));
+    cases.emplace_back(new test_optimized_probe<test_group_norm>(!apple_arm64, GGML_TYPE_F32, dims{33, 7, 132, 2}, 4, 1e-8f, false, true));
+    cases.emplace_back(new test_optimized_probe<test_optimized_norm_range>(!apple_arm64, GGML_TYPE_F32,
+        dims{33, 7, 132, 2}, 4, 1e-8f));
+    // Existing CPU fusions and structural hints must retain native execution.
+    cases.emplace_back(new test_optimized_probe<test_mul_mat_hadamard>(false, GGML_TYPE_F32, GGML_TYPE_F32, 128, 32, 128));
+    cases.emplace_back(new test_optimized_probe<test_rms_norm_mul_vector>(false, dims{2048, 32, 1, 1}));
+    cases.emplace_back(new test_optimized_probe<test_rms_norm_mul_vector>(!apple_arm64, dims{2048, 32, 1, 1}, false, 1));
+    // Unsupported layouts/types must still execute correctly on default CPU kernels.
+    cases.emplace_back(new test_optimized_probe<test_mul_mat>(false, GGML_TYPE_F16, GGML_TYPE_F32,
+        128, 64, 128, one, one));
+    cases.emplace_back(new test_optimized_probe<test_norm>(false, GGML_TYPE_F32, dims{128, 16, 4, 2}, true));
+    cases.emplace_back(new test_optimized_probe<test_conv_2d_dw>(false, dims{128, 1, 64, 2}, dims{3, 1, 1, 64}, 1, 1, 1, true));
+    for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32}) {
+        cases.emplace_back(new test_optimized_probe<test_dup>(true, type, dims{65, 33, 4, 2}, dims{1, 0, 2, 3}));
+        cases.emplace_back(new test_optimized_probe<test_dup>(false, type, dims{65, 33, 4, 2}));
+    }
+    // Output sizes are exactly 384 KiB minus one element, 384 KiB, and one element above.
+    for (int axis : {1, 2}) {
+        for (int64_t elements : {98303, 98304, 98305}) {
+            dims shape{1, 1, 1, 1};
+            shape[axis] = elements - 1;
+            cases.emplace_back(new test_optimized_probe<test_concat>(
+                !apple_arm64 || elements >= 98304, GGML_TYPE_F32, shape, 1, axis));
+        }
+    }
+    for (int axis : {0, 3}) {
+        dims shape{1, 1, 1, 1};
+        shape[axis] = 98303;
+        cases.emplace_back(new test_optimized_probe<test_concat>(!apple_arm64, GGML_TYPE_F32, shape, 1, axis));
+    }
+    for (auto type : {GGML_TYPE_F16, GGML_TYPE_I32}) {
+        cases.emplace_back(new test_optimized_probe<test_concat>(!apple_arm64, type, dims{256, 512, 1, 1}, 256, 1));
+    }
+    return cases;
+}
+
+// The AMX-INT8 tier of optimized_v1 must give the AVX-512 VNNI kernel's Q8_0 products bit for bit: same quantized
+// activations, exact integer block sums, same scale arithmetic and accumulation order. Skipped without the tier.
+static bool test_optimized_amx_bitwise(ggml_backend_dev_t dev, int threads) {
+    ggml_backend_t vnni = ggml_backend_dev_init_with_impl(dev, "optimized_v1", "isa=avx512");
+    ggml_backend_t amx = vnni ? ggml_backend_dev_init_with_impl(dev, "optimized_v1", "isa=amx") : nullptr;
+    if (!vnni || !amx) {
+        if (vnni) ggml_backend_free(vnni);
+        printf("optimized_v1.amx.bitwise=SKIP (no AMX-INT8 tier on this build/device)\n");
+        return true;
+    }
+    auto set_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(
+        ggml_backend_dev_backend_reg(dev), "ggml_backend_set_n_threads");
+    if (set_threads) { set_threads(vnni, threads); set_threads(amx, threads); }
+    struct shape { int64_t m, n, k, a2, b2; };
+    // Column and row tails, encoder-sized products, a 33-column product and broadcast batches.
+    const shape shapes[] = {{131, 37, 128, 1, 1}, {768, 750, 768, 1, 1}, {3072, 33, 768, 1, 1},
+                            {1024, 352, 1024, 1, 1}, {131, 35, 128, 2, 4}, {80, 64, 256, 1, 1}};
+    bool ok = true;
+    for (const auto & s : shapes) {
+        std::vector<float> av(s.k * s.m * s.a2), bv(s.k * s.n * s.b2);
+        for (size_t i = 0; i < av.size(); ++i) av[i] = 0.1f * std::sin(0.37f * float(i));
+        for (size_t i = 0; i < bv.size(); ++i) bv[i] = std::cos(0.11f * float(i)) * (1.0f + float(i % 7));
+        std::vector<uint8_t> aq(ggml_row_size(GGML_TYPE_Q8_0, s.k) * s.m * s.a2);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, av.data(), aq.data(), 0, s.m * s.a2, s.k, nullptr);
+        std::vector<float> results[2];
+        ggml_backend_t backends[2] = {vnni, amx};
+        for (int j = 0; j < 2 && ok; ++j) {
+            ggml_context_ptr ctx(ggml_init({16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true}));
+            auto * a = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q8_0, s.k, s.m, s.a2);
+            auto * b = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, s.k, s.n, s.b2);
+            auto * out = ggml_mul_mat(ctx.get(), a, b);
+            auto * graph = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(graph, out);
+            ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backends[j]));
+            ok = buffer != nullptr;
+            if (!ok) break;
+            ggml_backend_tensor_set(a, aq.data(), 0, aq.size());
+            ggml_backend_tensor_set(b, bv.data(), 0, bv.size() * sizeof(float));
+            ok = ggml_backend_graph_compute(backends[j], graph) == GGML_STATUS_SUCCESS;
+            results[j].resize(ggml_nelements(out));
+            ggml_backend_tensor_get(out, results[j].data(), 0, results[j].size() * sizeof(float));
+        }
+        const bool same = ok && std::memcmp(results[0].data(), results[1].data(), results[0].size() * sizeof(float)) == 0;
+        printf("optimized_v1.amx.bitwise.q8_0 m=%lld n=%lld k=%lld batches=%lldx%lld=%s\n", (long long) s.m, (long long) s.n,
+               (long long) s.k, (long long) s.a2, (long long) s.b2, same ? "OK" : "FAIL");
+        ok = same;
+        if (!ok) break;
+    }
+    ggml_backend_free(amx);
+    ggml_backend_free(vnni);
+    return ok;
+}
+
+static bool test_optimized_plan_reuse(ggml_backend_t backend, ggml_type type = GGML_TYPE_F32, bool bias_activation = false,
+                                  ggml_unary_op unary = GGML_UNARY_OP_COUNT, bool panels = false, bool repacked = false, int64_t k = 128, int64_t columns = 35) {
+    // Real pointwise dimensions, independent scalar reference. Five executions
+    // cover repeat, changed input, changed/rebound weights, and return to A.
+    const int64_t m = panels || repacked ? 128 : 132;
+    const int64_t n = repacked ? columns : panels || type == GGML_TYPE_Q8_0 ? 35 : 31;
+    ggml_context_ptr ctx(ggml_init({2 * 1024 * 1024, nullptr, true}));
+    ggml_context_ptr weight_ctx;
+    ggml_backend_buffer_ptr packed_buffer;
+    if (repacked) weight_ctx.reset(ggml_init({1024 * 1024, nullptr, true}));
+    auto * a = ggml_new_tensor_2d(repacked ? weight_ctx.get() : ctx.get(), type, k, m);
+    if (repacked) {
+        auto * dev = ggml_backend_get_device(backend);
+        using Allocate = ggml_backend_buffer_t (*)(ggml_backend_t, ggml_context *, ggml_tensor * const *, size_t);
+        auto allocate = reinterpret_cast<Allocate>(ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_backend_cpu_alloc_matmul_weights"));
+        if (!allocate) return false;
+        packed_buffer.reset(allocate(backend, weight_ctx.get(), &a, 1));
+        if (!packed_buffer || !a->extra) return false;
+    }
+    auto * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, k, n);
+    auto * out = ggml_mul_mat(ctx.get(), a, b);
+    ggml_tensor * bias = nullptr;
+    if (bias_activation) {
+        bias = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, m);
+        out = ggml_silu(ctx.get(), ggml_add(ctx.get(), out, bias));
+    }
+    if (unary != GGML_UNARY_OP_COUNT) out = ggml_unary(ctx.get(), out, unary);
+    auto * small = ggml_mul_mat(ctx.get(), a, ggml_view_2d(ctx.get(), b, k, 1, b->nb[1], 0));
+    auto * graph = ggml_new_graph(ctx.get()); ggml_build_forward_expand(graph, out);
+    auto * small_graph = ggml_new_graph(ctx.get()); ggml_build_forward_expand(small_graph, small);
+    auto * plain = repacked ? ggml_new_tensor_2d(ctx.get(), type, k, m) : nullptr;
+    auto * plain_out = repacked ? ggml_mul_mat(ctx.get(), plain, b) : nullptr;
+    auto * plain_graph = repacked ? ggml_new_graph(ctx.get()) : nullptr;
+    if (repacked) ggml_build_forward_expand(plain_graph, plain_out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer) return false;
+    ggml_backend_t native = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!native) return false;
+    auto * original_a = a->data;
+    auto * plan = ggml_backend_graph_plan_create(backend, graph);
+    if (!plan) { ggml_backend_free(native); return false; }
+    std::vector<float> av(k * m), bv(k * n), values(m * n), initial;
+    std::vector<uint8_t> aq(ggml_row_size(type, k) * m);
+    std::vector<uint8_t> bq(ggml_row_size(GGML_TYPE_Q8_0, k) * n);
+    std::vector<float> reference_b(k * n);
+    std::vector<float> bias_values(bias_activation ? m : 0);
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto executions = reinterpret_cast<uint64_t (*)(ggml_backend_t, ggml_op)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_optimized_executions"));
+    const uint64_t before = executions ? executions(backend, GGML_OP_UNARY) : 0;
+    bool ok = true;
+    double fp32_rounding_max = 0;
+    float native_max = 0;
+    for (int step = 0; ok && step < 5; ++step) {
+        for (size_t i = 0; i < av.size(); ++i) av[i] = 0.1f * std::sin(float(i + (step == 3 ? 73 : 0)));
+        for (size_t i = 0; i < bv.size(); ++i) bv[i] = 0.1f * std::cos(float(i + (step == 2 ? 29 : 0)));
+        reference_b = bv;
+        if (bias_activation) {
+            for (int64_t row = 0; row < m; ++row) bias_values[row] = 0.03f * std::sin(float(row + (step == 2 ? 17 : 0)));
+            ggml_backend_tensor_set(bias, bias_values.data(), 0, bias_values.size() * sizeof(float));
+        }
+        if (type == GGML_TYPE_Q8_0) {
+            ggml_quantize_chunk(type, av.data(), aq.data(), 0, m, k, nullptr);
+            ggml_get_type_traits(type)->to_float(aq.data(), av.data(), k * m);
+            ggml_quantize_chunk(type, bv.data(), bq.data(), 0, n, k, nullptr);
+            ggml_get_type_traits(type)->to_float(bq.data(), reference_b.data(), k * n);
+        }
+        a->data = original_a;
+        if (step != 3 || repacked) ggml_backend_tensor_set(a,
+            type == GGML_TYPE_F32 ? static_cast<void *>(av.data()) : static_cast<void *>(aq.data()), 0, ggml_nbytes(a));
+        ggml_backend_tensor_set(b, bv.data(), 0, bv.size() * sizeof(float));
+        if (step == 3 && !repacked) a->data = type == GGML_TYPE_F32 ? static_cast<void *>(av.data()) : static_cast<void *>(aq.data()); // Rebinding is legal for a fixed-layout CPU plan.
+        if (step == 2) {
+            ok = ggml_backend_graph_compute(backend, small_graph) == GGML_STATUS_SUCCESS;
+            if (!ok) break;
+        }
+        const auto status = step == 2 || step == 4 ? ggml_backend_graph_compute(backend, graph)
+                                                   : ggml_backend_graph_plan_compute(backend, plan);
+        if (status != GGML_STATUS_SUCCESS) { ok = false; break; }
+        ggml_backend_tensor_get(out, values.data(), 0, values.size() * sizeof(float));
+        for (int64_t col = 0; ok && col < n; ++col)
+            for (int64_t row = 0; ok && row < m; ++row) {
+                double sum = 0;
+                for (int64_t p = 0; p < k; ++p) sum += double(av[row * k + p]) * reference_b[col * k + p];
+                if (repacked) {
+                    // Independent scalar Q8 block dot + FP32 FMA, the reference
+                    // implementation's accumulation contract. FP64 drift is a
+                    // diagnostic, not an accidental requirement for compensation.
+                    const int64_t block = ggml_blck_size(type);
+                    const size_t bytes = ggml_type_size(type);
+                    float rounded = 0;
+                    for (int64_t q = 0; q < k / block; ++q) {
+                        const auto * pa = aq.data() + (row * (k / block) + q) * bytes;
+                        const auto * pb = bq.data() + (col * (k / block) + q) * bytes;
+                        ggml_fp16_t da, db;
+                        std::memcpy(&da, pa, sizeof(da));
+                        std::memcpy(&db, pb, sizeof(db));
+                        const auto * ia = reinterpret_cast<const int8_t *>(pa + sizeof(da));
+                        const auto * ib = reinterpret_cast<const int8_t *>(pb + sizeof(db));
+                        int dot = 0;
+                        for (int j = 0; j < block; ++j) dot += int(ia[j]) * ib[j];
+                        const float scale = ggml_fp16_to_fp32(da) * ggml_fp16_to_fp32(db);
+                        rounded = std::fma(static_cast<float>(dot), scale, rounded);
+                    }
+                    fp32_rounding_max = std::max(fp32_rounding_max, std::abs(sum - rounded));
+                    sum = rounded;
+                }
+                if (bias_activation) {
+                    const float z = static_cast<float>(sum) + bias_values[row];
+                    sum = z / (1.0 + std::exp(-double(z)));
+                }
+                if (unary == GGML_UNARY_OP_TANH) sum = std::tanh(static_cast<float>(sum));
+                if (unary == GGML_UNARY_OP_SIGMOID) sum = 1.f / (1.f + std::exp(-static_cast<float>(sum)));
+                ok = std::isfinite(values[col * m + row]) && std::abs(values[col * m + row] - sum) < 1e-6;
+                if (!ok) printf("plan_reuse step=%d row=%lld col=%lld actual=%.9g reference=%.9g error=%.9g\n", step, (long long) row, (long long) col, values[col * m + row], sum, std::abs(values[col * m + row] - sum));
+            }
+        // Ordinary weights run through native CPU. A packed matrix requires
+        // optimized_v1, so compare plan reuse against a fresh plan in addition
+        // to the independent scalar block-dot check above.
+        if (repacked) {
+            auto * fresh = ggml_backend_graph_plan_create(backend, graph);
+            if (!fresh) { ok = false; break; }
+            ok = ok && ggml_backend_graph_plan_compute(backend, fresh) == GGML_STATUS_SUCCESS;
+            ggml_backend_graph_plan_free(backend, fresh);
+        } else if (ggml_backend_graph_compute(native, graph) != GGML_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+        std::vector<float> native_values(values.size());
+        ggml_backend_tensor_get(out, native_values.data(), 0, native_values.size() * sizeof(float));
+        for (size_t i = 0; ok && i < values.size(); ++i)
+            ok = std::isfinite(native_values[i]) && std::abs(values[i] - native_values[i]) < 1e-6f;
+        if (repacked && ok) {
+            ggml_backend_tensor_set(plain, aq.data(), 0, aq.size());
+            if (ggml_backend_graph_compute(native, plain_graph) != GGML_STATUS_SUCCESS) { ok = false; break; }
+            ggml_backend_tensor_get(plain_out, native_values.data(), 0, native_values.size() * sizeof(float));
+            // Same peak-relative Q8 criterion as test_cpu_extra_buffers.
+            float peak = 0, diff = 0;
+            for (size_t i = 0; i < values.size(); ++i) {
+                ok = ok && std::isfinite(native_values[i]);
+                peak = std::max(peak, std::abs(native_values[i]));
+                diff = std::max(diff, std::abs(values[i] - native_values[i]));
+            }
+            native_max = std::max(native_max, diff);
+            ok = ok && peak > 0 && diff <= 1e-5f * peak;
+        }
+        if (step == 0) initial = values;
+        if (step == 1 || step == 4) ok = ok && initial == values;
+    }
+    if (bias_activation && strcmp(ggml_backend_get_impl(backend), "optimized_v1") == 0)
+        ok = ok && executions && executions(backend, GGML_OP_UNARY) - before == 5;
+    if (unary != GGML_UNARY_OP_COUNT && strcmp(ggml_backend_get_impl(backend), "optimized_v1") == 0)
+        ok = ok && executions && executions(backend, GGML_OP_UNARY) - before ==
+            (backend_has_feature(backend, "OPTIMIZED_LIBMVEC") ? 5u : 0u);
+    a->data = original_a;
+    ggml_backend_graph_plan_free(backend, plan);
+    ggml_backend_free(native);
+    const char * suffix = repacked ? ".repacked" : unary == GGML_UNARY_OP_TANH ? ".tanh" :
+        unary == GGML_UNARY_OP_SIGMOID ? ".sigmoid" : bias_activation ? ".bias_unary" : panels ? ".panels" : "";
+    if (repacked) printf("optimized_v1.q8_repack.fp32_rounding_max_abs %.9g native_max_abs %.9g\n", fp32_rounding_max, native_max);
+    printf("optimized_v1.plan_reuse.%s%s k=%lld n=%lld %s (repeat/input/weight-update/shape/return)\n", ggml_type_name(type), suffix, (long long) k, (long long) n, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op_names_filter, const char * params_filter,
-                         printer * output_printer, const char * test_file_path) {
+                         printer * output_printer, const char * test_file_path, bool gfx1151_v1_suite, bool optimized_v1_suite, bool log_impl, bool bavx512_isa, bool vnni_isa, bool avx512_isa) {
     auto filter_test_cases = [](std::vector<std::unique_ptr<test_case>> & test_cases, const char * params_filter) {
         if (params_filter == nullptr) {
             return;
@@ -9436,7 +10784,11 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
 
     std::vector<std::unique_ptr<test_case>> test_cases;
 
-    if (test_file_path == nullptr) {
+    if (optimized_v1_suite) {
+        test_cases = make_test_cases_optimized_v1(bavx512_isa, vnni_isa, avx512_isa, backend_has_feature(backend, "OPTIMIZED_LIBMVEC"));
+    } else if (gfx1151_v1_suite) {
+        test_cases = make_test_cases_gfx1151_v1();
+    } else if (test_file_path == nullptr) {
         switch (mode) {
         case MODE_TEST:
         case MODE_GRAD:
@@ -9453,6 +10805,22 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
 
     filter_test_cases(test_cases, params_filter);
 
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto executions = reinterpret_cast<uint64_t (*)(ggml_backend_t, ggml_op)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_optimized_executions"));
+    const auto check_dispatch = [&](test_case & test, uint64_t before) {
+        if (!log_impl && !optimized_v1_suite) return true;
+        const auto count = executions ? executions(backend, test.execution_probe_op()) - before : 0;
+        if (log_impl) printf("impl.probe=%s optimized_executions=%llu\n", test.vars().c_str(), (unsigned long long)count);
+        if (!optimized_v1_suite || strcmp(ggml_backend_get_impl(backend), "optimized_v1") != 0) return true;
+        const bool expected = test.vars().find("expected_impl=optimized_v1") != std::string::npos;
+        if (expected != (count > 0)) {
+            fprintf(stderr, "Unexpected optimized_v1 dispatch: %s\n", test.vars().c_str());
+            return false;
+        }
+        return true;
+    };
+
     if (mode == MODE_TEST) {
         ggml_backend_t backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
         if (backend_cpu == NULL) {
@@ -9466,14 +10834,17 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
         auto * set_use_ref = (ggml_backend_cpu_set_use_ref_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_use_ref");
         if (set_use_ref) {
-            set_use_ref(backend_cpu, true);
+            set_use_ref(backend_cpu, !optimized_v1_suite);
         }
 
         size_t n_ok = 0;
         size_t                   tests_run = 0;
         std::vector<std::string> failed_tests;
         for (auto & test : test_cases) {
+            const uint64_t before = executions ? executions(backend, test->execution_probe_op()) : 0;
             test_status_t status = test->eval(backend, backend_cpu, op_names_filter, output_printer);
+            if (status != test_status_t::SKIPPED && status != test_status_t::NOT_SUPPORTED && !check_dispatch(*test, before))
+                status = test_status_t::FAIL;
             if (status == test_status_t::SKIPPED || status == test_status_t::NOT_SUPPORTED) {
                 continue;
             }
@@ -9489,7 +10860,23 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
 
         ggml_backend_free(backend_cpu);
 
-        return n_ok == tests_run;
+        bool reuse_ok = true;
+        if (optimized_v1_suite) {
+            reuse_ok &= test_optimized_plan_reuse(backend);
+            reuse_ok &= test_optimized_plan_reuse(backend, GGML_TYPE_F32, false, GGML_UNARY_OP_COUNT, true);
+            reuse_ok &= test_optimized_plan_reuse(backend, GGML_TYPE_Q8_0);
+            if (vnni_isa && backend_has_feature(backend, "REPACK") &&
+                strcmp(ggml_backend_get_impl(backend), "optimized_v1") == 0) {
+                for (int64_t depth : {128, 512, 2048})
+                    for (int64_t columns : {1, 2, 3, 4, 5, 6, 7, 35})
+                        reuse_ok &= test_optimized_plan_reuse(backend, GGML_TYPE_Q8_0, false,
+                            GGML_UNARY_OP_COUNT, false, true, depth, columns);
+            }
+            reuse_ok &= test_optimized_plan_reuse(backend, GGML_TYPE_F32, true);
+            reuse_ok &= test_optimized_plan_reuse(backend, GGML_TYPE_F32, false, GGML_UNARY_OP_TANH);
+            reuse_ok &= test_optimized_plan_reuse(backend, GGML_TYPE_F32, false, GGML_UNARY_OP_SIGMOID);
+        }
+        return n_ok == tests_run && reuse_ok;
     }
 
     if (mode == MODE_GRAD) {
@@ -9505,10 +10892,15 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
     }
 
     if (mode == MODE_PERF) {
+        bool ok = true;
         for (auto & test : test_cases) {
-            test->eval_perf(backend, op_names_filter, output_printer);
+            const uint64_t before = executions ? executions(backend, test->execution_probe_op()) : 0;
+            bool executed = false;
+            const bool passed = test->eval_perf(backend, op_names_filter, output_printer, &executed, optimized_v1_suite && test->run_whole_graph());
+            if (optimized_v1_suite) ok = passed && ok;
+            if (executed) ok = check_dispatch(*test, before) && ok;
         }
-        return true;
+        return ok;
     }
 
     if (mode == MODE_SUPPORT) {
@@ -9640,6 +11032,10 @@ static void usage(char ** argv) {
     printf("    op names for -o are as given by ggml_op_desc() (e.g. ADD, MUL_MAT, etc),\n");
     printf("        optionally including the full test case string (e.g. \"ADD(type=f16,ne=[1,1,8,1],nr=[1,1,1,1],nf=1)\")\n");
     printf("    --output specifies output format (default: console, options: console, sql, csv)\n");
+    printf("    --backend-impl selects an optional backend implementation; --backend-params passes implementation parameters\n");
+    printf("    --suite optimized_v1 selects real audio-model shapes and default-path controls\n");
+    printf("    --threads <n> sets backend threads; --log reports implementation execution counts\n");
+    printf("    --suite gfx1151_v1 selects focused matmul and IM2COL1D correctness/performance cases\n");
     printf("    --list-ops lists all available GGML operations\n");
     printf("    --show-coverage shows test coverage\n");
     printf("    --test-file reads test operators from a test file generated by llama-export-graph-ops\n");
@@ -9652,6 +11048,14 @@ int main(int argc, char ** argv) {
     const char * backend_filter = nullptr;
     const char * params_filter = nullptr;
     const char * test_file_path = nullptr;
+    const char * impl = nullptr;
+    const char * backend_params = nullptr;
+    bool gfx1151_v1_suite = false;
+    bool optimized_v1_suite = false;
+    bool log_impl = false;
+    int backend_threads = N_THREADS;
+    ggml_time_init(); // before the first ggml_time_us(): on Windows it divides by the timer frequency set here
+    const auto session_started = ggml_time_us();
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "test") == 0) {
@@ -9683,6 +11087,22 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--backend-impl") == 0) {
+            if (i + 1 >= argc) return 1;
+            impl = argv[++i];
+        } else if (strcmp(argv[i], "--backend-params") == 0) {
+            if (i + 1 >= argc) return 1;
+            backend_params = argv[++i];
+        } else if (strcmp(argv[i], "--suite") == 0) {
+            if (i + 1 >= argc) return 1;
+            const std::string suite = argv[++i];
+            gfx1151_v1_suite = suite == "gfx1151_v1";
+            optimized_v1_suite = suite == "optimized_v1";
+            if (!gfx1151_v1_suite && !optimized_v1_suite) return 1;
+        } else if (strcmp(argv[i], "--threads") == 0) {
+            if (i + 1 >= argc || (backend_threads = atoi(argv[++i])) <= 0) return 1;
+        } else if (strcmp(argv[i], "--log") == 0) {
+            log_impl = true;
         } else if (strcmp(argv[i], "--output") == 0) {
             if (i + 1 < argc) {
                 if (!output_format_from_str(argv[++i], output_format)) {
@@ -9711,6 +11131,8 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
+
+    if ((gfx1151_v1_suite || optimized_v1_suite) && (test_file_path || mode == MODE_GRAD)) return 1;
 
     // load and enumerate backends
     ggml_backend_load_all();
@@ -9742,14 +11164,30 @@ int main(int argc, char ** argv) {
             continue;
         }
 
-        ggml_backend_t backend = ggml_backend_dev_init(dev, NULL);
-        GGML_ASSERT(backend != NULL);
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (optimized_v1_suite && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            auto * native = ggml_backend_dev_init(dev, nullptr);
+            auto * optimized = ggml_backend_dev_init_with_impl(dev, "optimized_v1", nullptr);
+            auto * invalid = ggml_backend_dev_init_with_impl(dev, "optimized_v1", "isa=avx2");
+            const bool selected = native && optimized && !invalid &&
+                strcmp(ggml_backend_get_impl(native), "default") == 0 &&
+                strcmp(ggml_backend_get_impl(optimized), "optimized_v1") == 0;
+            if (native) ggml_backend_free(native);
+            if (optimized) ggml_backend_free(optimized);
+            if (invalid) ggml_backend_free(invalid);
+            printf("optimized_v1.arm64.selection=%s\n", selected ? "OK" : "FAIL");
+            if (!selected) return 1;
+        }
+#endif
+        ggml_backend_t backend = ggml_backend_dev_init_with_impl(dev, impl, backend_params);
+        if (!backend) return 1;
+        printf("backend.impl=%s\n", ggml_backend_get_impl(backend));
 
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
         if (ggml_backend_set_n_threads_fn) {
             // TODO: better value for n_threads
-            ggml_backend_set_n_threads_fn(backend, N_THREADS);
+            ggml_backend_set_n_threads_fn(backend, backend_threads);
         }
 
         size_t free, total;  // NOLINT
@@ -9758,7 +11196,36 @@ int main(int argc, char ** argv) {
                                                              false, "", ggml_backend_dev_description(dev),
                                                              total / 1024 / 1024, free / 1024 / 1024, true));
 
-        bool ok = test_backend(backend, mode, op_names_filter, params_filter, output_printer.get(), test_file_path);
+        // Both implementations receive the same persistent pool. This excludes
+        // thread creation from the kernel comparison.
+        ggml_threadpool_t probe_pool = nullptr;
+        auto new_pool = reinterpret_cast<ggml_threadpool_t (*)(ggml_threadpool_params *)>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new"));
+        auto free_pool = reinterpret_cast<void (*)(ggml_threadpool_t)>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free"));
+        auto set_pool = reinterpret_cast<void (*)(ggml_backend_t, ggml_threadpool_t)>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool"));
+        if (optimized_v1_suite && new_pool && free_pool && set_pool) {
+            auto parameters = ggml_threadpool_params_default(backend_threads);
+            parameters.poll = 0;
+            probe_pool = new_pool(&parameters);
+            set_pool(backend, probe_pool);
+        }
+        bool bavx512_isa = false, vnni_isa = false, avx512_isa = false;
+#if defined(GGML_CPU_OPTIMIZED_V1_SUPPORTED)
+        avx512_isa = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+            __builtin_cpu_supports("avx512vl") && (!backend_params || strcmp(backend_params, "isa=avx2") != 0);
+        vnni_isa = __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw") &&
+            __builtin_cpu_supports("f16c") &&
+            (!backend_params || strcmp(backend_params, "isa=avx2") != 0);
+        bavx512_isa = __builtin_cpu_supports("avx512bf16") &&
+            (!backend_params || strcmp(backend_params, "isa=avx2") != 0);
+#endif
+        bool ok = test_backend(backend, mode, op_names_filter, params_filter, output_printer.get(), test_file_path, gfx1151_v1_suite, optimized_v1_suite, log_impl, bavx512_isa, vnni_isa, avx512_isa);
+#if !(defined(__APPLE__) && defined(__aarch64__))
+        if (optimized_v1_suite && mode == MODE_TEST && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)
+            ok = test_optimized_amx_bitwise(dev, backend_threads) && ok;
+#endif
 
         if (ok) {
             n_ok++;
@@ -9766,7 +11233,9 @@ int main(int argc, char ** argv) {
         output_printer->print_backend_status(
             backend_status_info(ggml_backend_name(backend), ok ? test_status_t::OK : test_status_t::FAIL));
 
+        if (probe_pool) set_pool(backend, nullptr);
         ggml_backend_free(backend);
+        if (probe_pool) free_pool(probe_pool);
     }
 
     ggml_quantize_free();
@@ -9778,6 +11247,7 @@ int main(int argc, char ** argv) {
     output_printer->print_overall_summary(
         overall_summary_info(n_ok, ggml_backend_dev_count(), n_ok == ggml_backend_dev_count()));
 
+    if (log_impl) printf("[TIMING] session.wall_ms %.3f\n", (ggml_time_us() - session_started) / 1000.0);
     if (n_ok != ggml_backend_dev_count()) {
         return 1;
     }

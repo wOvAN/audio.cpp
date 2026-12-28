@@ -1,6 +1,5 @@
 #include "engine/community_models/mira_tts/session.h"
 
-#include "engine/community_models/mira_tts/decoder.h"
 #include "engine/community_models/mira_tts/generator.h"
 #include "engine/community_models/mira_tts/processor.h"
 #include "engine/community_models/mira_tts/prompt.h"
@@ -68,7 +67,7 @@ MiraGenerationOptions generation_options(const runtime::TaskRequest & request) {
     if (out.max_new_tokens < 1 || out.top_k < 1 || out.temperature <= 0.0F ||
         out.top_p <= 0.0F || out.top_p > 1.0F || out.min_p < 0.0F ||
         out.min_p > 1.0F || out.repetition_penalty < 1.0F) {
-        throw std::runtime_error("MiraTTS generation options are outside their valid ranges");
+        throw runtime::InvalidRequestError("MiraTTS generation options are outside their valid ranges");
     }
     return out;
 }
@@ -159,10 +158,20 @@ MiraTTSOfflineSession::MiraTTSOfflineSession(
         *assets_, execution, kGraphBytes, kGraphBytes, kWeightBytes, lm_type);
     processor_ = std::make_unique<MiraConvNeXtAcousticProcessor>(
         *assets_, execution, kWeightBytes, kGraphBytes, linear_type, conv_type);
-    // ggml's current CUDA ConvTranspose1d kernel requires F32 weights.
-    decoder_ = std::make_unique<MiraSnakeConvDecoder>(
-        *assets_, execution, kWeightBytes, kGraphBytes,
-        assets::TensorStorageType::F32);
+    codecs::DacAutoencoderOptions codec;
+    codec.trace_name = "mira_tts.decoder.dac";
+    codec.graph_context_bytes = kGraphBytes;
+    codec.weight_context_bytes = kWeightBytes;
+    codec.weight_storage_type = assets::TensorStorageType::F32;
+    if (execution.backend_type() == core::BackendType::Cuda || execution.backend_type() == core::BackendType::Vulkan)
+        codec.decoder_conv = codecs::DacConvImpl::ImplicitGemm;
+    if (execution.backend_type() == core::BackendType::Cuda)
+        codec.temporal_weight_storage = assets::TensorStorageType::F16;
+    codec.tile_frames = runtime::parse_i64_option(normalized_options.options, {"mira_tts.vae_tile_frames"}).value_or(0);
+    codec.tile_overlap_frames = runtime::parse_i64_option(
+        normalized_options.options, {"mira_tts.vae_tile_overlap_frames"});
+    decoder_ = std::make_unique<codecs::DacAutoencoderRuntime>(*assets_->decoder_weights, execution, assets_->decoder, codec);
+    upsampler_ = audio::FlashSrModel::load_from_tensor_source(assets_->upsampler_weights, execution.config());
 }
 
 MiraTTSOfflineSession::~MiraTTSOfflineSession() = default;
@@ -252,6 +261,7 @@ const std::vector<int32_t> & MiraTTSOfflineSession::context_codes(
 
 runtime::TaskResult MiraTTSOfflineSession::run(
     const runtime::TaskRequest & request) {
+    const auto wall_start = std::chrono::steady_clock::now();
     require_prepared("MiraTTS run");
     runtime::validate_spec_backed_request_options(
         request.options, *contract_, "MiraTTS");
@@ -265,6 +275,7 @@ runtime::TaskResult MiraTTSOfflineSession::run(
     runtime::TaskResult result;
     result.audio_output = synthesize_text(
         request.text_input->text, codes, generation_options(request));
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return result;
 }
 
@@ -295,11 +306,16 @@ runtime::AudioBuffer MiraTTSOfflineSession::synthesize_text(
     engine::debug::timing_log_scalar(
         "mira_tts.processor_ms", engine::debug::elapsed_ms(processor_start));
     const auto decoder_start = Clock::now();
-    auto audio = decoder_->decode(
-        latents, static_cast<int64_t>(speech_codes.size()));
+    const auto decoded = decoder_->decode(latents, static_cast<int64_t>(speech_codes.size()),
+                                          codecs::DacLatentLayout::ChannelMajor);
+    // FlashSR consumes host samples and no longer needs the DAC workspace.
+    decoder_->release_runtime_graphs();
+    const auto upsample_start = Clock::now();
+    auto enhanced = upsampler_.super_resolve_mono_16k(decoded.samples);
+    debug::timing_log_scalar("mira_tts.decoder.flashsr_ms", debug::elapsed_ms(upsample_start));
     engine::debug::timing_log_scalar(
         "mira_tts.decoder_ms", engine::debug::elapsed_ms(decoder_start));
-    return audio;
+    return {enhanced.sample_rate, 1, std::move(enhanced.samples)};
 }
 
 runtime::StreamingPolicy MiraTTSOfflineSession::streaming_policy() const {
@@ -311,6 +327,7 @@ runtime::StreamingPolicy MiraTTSOfflineSession::streaming_policy() const {
 
 void MiraTTSOfflineSession::start_stream(
     const runtime::TaskRequest & request) {
+    stream_wall_start_ = std::chrono::steady_clock::now();
     require_prepared("MiraTTS streaming");
     runtime::validate_spec_backed_request_options(
         request.options, *contract_, "MiraTTS");
@@ -376,6 +393,7 @@ runtime::TaskResult MiraTTSOfflineSession::finish_stream() {
     }
     result.audio_output = std::move(merged);
     reset();
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(stream_wall_start_));
     return result;
 }
 

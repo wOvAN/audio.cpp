@@ -1,5 +1,7 @@
 #include "engine/community_models/echo_tts/session.h"
 
+#include "engine/framework/debug/profiler.h"
+
 #include "engine/community_models/echo_tts/dit.h"
 #include "engine/community_models/echo_tts/latent_post.h"
 #include "engine/community_models/echo_tts/tokenizer.h"
@@ -7,9 +9,11 @@
 #include "engine/framework/audio/conversion.h"
 #include "engine/framework/audio/resampling.h"
 #include "engine/framework/audio/waveform_ops.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
+#include "engine/framework/io/text.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -102,6 +107,42 @@ constexpr int64_t kMinWindowFrames = 128;
 // length then reuse the same graph and the same gallocr reservation.
 constexpr int64_t kWindowQuantum = 64;
 
+// Model payload: versioned by the cache key, followed by encoder identity,
+// frame count and contiguous PCA-projected float latents. DiskCache owns the
+// file envelope, checksum, locking, publication and eviction.
+uint64_t reference_encoder_identity(const EchoTtsAssets & assets, const core::BackendConfig & backend) {
+    uint64_t hash = 14695981039346656037ULL;
+    auto mix = [&hash](const void * data, size_t size) {
+        const auto * bytes = static_cast<const unsigned char *>(data);
+        for (size_t i = 0; i < size; ++i) {
+            hash ^= bytes[i];
+            hash *= 1099511628211ULL;
+        }
+    };
+    auto tensors = assets.codec_weights->tensors();
+    std::sort(tensors.begin(), tensors.end(), [](const auto & a, const auto & b) {
+        return a.name < b.name;
+    });
+    for (const auto & metadata : tensors) {
+        if (metadata.name.compare(0, 8, "encoder.") != 0 &&
+            metadata.name.compare(0, 10, "quantizer.") != 0) {
+            continue;
+        }
+        const auto tensor = assets.codec_weights->require_tensor_data(metadata.name);
+        mix(metadata.name.data(), metadata.name.size());
+        mix(metadata.dtype.data(), metadata.dtype.size());
+        mix(metadata.shape.data(), metadata.shape.size() * sizeof(int64_t));
+        mix(tensor.bytes.data(), tensor.bytes.size());
+    }
+    mix(assets.pca.components.data(), assets.pca.components.size() * sizeof(float));
+    mix(assets.pca.mean.data(), assets.pca.mean.size() * sizeof(float));
+    mix(&assets.pca.latent_scale, sizeof(float));
+    mix(&backend.type, sizeof(backend.type));
+    mix(&backend.device, sizeof(backend.device));
+    mix(backend.impl.data(), backend.impl.size());
+    return hash;
+}
+
 // Opt-in, not opt-out. See the comment at the adaptive-window call site for why
 // the default is the full trained window.
 bool echo_adaptive_window_enabled() {
@@ -117,6 +158,31 @@ int64_t quantize_window(int64_t frames, int64_t max_frames) {
     frames = std::max<int64_t>(frames, kMinWindowFrames);
     frames = ((frames + kWindowQuantum - 1) / kWindowQuantum) * kWindowQuantum;
     return std::min<int64_t>(frames, max_frames);
+}
+
+// For KV-cache allocation mostly, determine number of kv-lanes to allocate
+// (may belong in a different source file?)
+int cfg_mode_to_kv_lanes(EchoCfgMode cfg_mode) {
+    switch (cfg_mode) {
+        case EchoCfgMode::Joint:
+            return 2;
+        case EchoCfgMode::Independent:
+            return 3;
+        default:
+            throw std::runtime_error("Echo-TTS unrecognized CFG mode.");
+    }
+}
+
+std::string trim_ascii(std::string text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\n' ||
+                           text.front() == '\r' || text.front() == '\t')) {
+    text.erase(text.begin());
+  }
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\n' ||
+                           text.back() == '\r' || text.back() == '\t')) {
+    text.pop_back();
+  }
+  return text;
 }
 
 // Predicts how many latents this chunk needs. Deliberately generous: a window
@@ -135,13 +201,9 @@ bool echo_debug_enabled() {
     }();
     return enabled;
 }
-#if defined(INTPTR_MAX) && (INTPTR_MAX == INT32_MAX)
-constexpr size_t kDefaultDitWeightContextBytes = 1024ull * 1024ull * 1024ull;
-#else
-constexpr size_t kDefaultDitWeightContextBytes = 6144ull * 1024ull * 1024ull;
-#endif
-constexpr size_t kDefaultCodecGraphArenaBytes = 1024ull * 1024ull * 1024ull;
-constexpr size_t kDefaultCodecWeightContextBytes = 2048ull * 1024ull * 1024ull;
+constexpr size_t kDefaultDitWeightContextBytes = 8ull * 1024ull * 1024ull;
+constexpr size_t kDefaultCodecGraphArenaBytes = 64ull * 1024ull * 1024ull;
+constexpr size_t kDefaultCodecWeightContextBytes = 8ull * 1024ull * 1024ull;
 
 EchoPcaState load_pca_state(
     const assets::TensorSource & source,
@@ -183,17 +245,36 @@ runtime::SessionOptions require_supported_session_options(
     runtime::SessionOptions options,
     const std::shared_ptr<const engine::model_spec::ModelContract> &contract) {
   // Older standalone GGUF packages embed a contract that predates the
-  // echo_tts.mem_saver option; keep them usable while still validating
+  // echo_tts.mem_saver + options; keep them usable while still validating
   // the value below.
   auto validation_options = options;
-  if (contract->session_option_keys.find("echo_tts.mem_saver") ==
-      contract->session_option_keys.end()) {
-    validation_options.options.erase("echo_tts.mem_saver");
+  for (auto key : {"echo_tts.mem_saver", "echo_tts.cfg_mode", "echo_tts.reference_cache_dir"}) {
+      if (contract->session_option_keys.find(key) ==
+          contract->session_option_keys.end()) {
+        validation_options.options.erase(key);
+      }
   }
   runtime::validate_spec_backed_session_options(
       validation_options, *contract, kFamily, "Echo-TTS");
   return options;
 }
+
+void require_supported_request_options(
+    const std::unordered_map<std::string, std::string> & options,
+    const engine::model_spec::ModelContract & contract) {
+    // Older standalone GGUF packages embed a contract that predates the
+    // 'guidance_interval' option; keep them usable while still validating
+    // the value below.
+    auto validation_options = options;
+    for (auto key : {"guidance_scale", "text_chunk_size", "sway_coeff", "t_schedule_mode"}) {
+        if (contract.request_option_keys.find(key) ==
+            contract.request_option_keys.end()) {
+          validation_options.erase(key);
+        }
+    }
+    runtime::validate_spec_backed_request_options(validation_options, contract, "Echo-TTS");
+}
+
 
 }  // namespace
 
@@ -213,6 +294,17 @@ EchoTtsSession::EchoTtsSession(
         RuntimeSessionBase::options().options, {"echo_tts.mem_saver"})) {
             mem_saver_ = runtime::parse_bool_option(*value, "echo_tts.mem_saver");
         }
+    if (const auto value = runtime::find_option(
+        RuntimeSessionBase::options().options, {"echo_tts.cfg_mode"})) {
+      const auto mode = engine::io::lowercase_ascii(trim_ascii(*value));
+      if (mode == "independent") {
+          cfg_mode_ = EchoCfgMode::Independent;
+      } else if (mode == "joint") {
+          cfg_mode_ = EchoCfgMode::Joint;
+      } else {
+          throw std::runtime_error("echo_tts.cfg_mode must be 'independent' or 'joint'");
+      }
+    }
     const auto slots = runtime::parse_int_option(
         RuntimeSessionBase::options().options, {"echo_tts.reference_cache_slots"});
     if (slots.has_value()) {
@@ -222,6 +314,14 @@ EchoTtsSession::EchoTtsSession(
         reference_cache_.set_capacity(static_cast<std::size_t>(*slots));
     } else {
         reference_cache_.set_capacity(kDefaultReferenceCacheSlots);
+    }
+    if (const auto dir = runtime::find_option(
+        RuntimeSessionBase::options().options, {"echo_tts.reference_cache_dir"})) {
+        if (!dir->empty()) {
+            io::DiskCacheConfig cache;
+            cache.directory = *dir;
+            reference_disk_cache_ = std::make_unique<io::DiskCache>(std::move(cache));
+        }
     }
     if (assets_ == nullptr) {
         throw std::runtime_error("Echo-TTS session requires loaded assets");
@@ -242,18 +342,46 @@ runtime::RunMode EchoTtsSession::run_mode() const { return task_.mode; }
 EchoSamplerOptions EchoTtsSession::parse_sampler_options(
     const std::unordered_map<std::string, std::string> & options) const {
     EchoSamplerOptions sampler;
+    sampler.cfg_mode = cfg_mode_; // Session-only option (for now), copy from the session
+    if (const auto t_schedule_mode_raw = runtime::find_option(options, {"t_schedule_mode"})) {
+        const auto t_schedule_mode = engine::io::lowercase_ascii(trim_ascii(*t_schedule_mode_raw));
+        if (t_schedule_mode == "linear") {
+            sampler.t_schedule_mode = EchoScheduleMode::Linear;
+        } else if (t_schedule_mode == "sway") {
+            sampler.t_schedule_mode = EchoScheduleMode::Sway;
+        } else {
+            throw runtime::InvalidRequestError("Echo-TTS t_schedule_mode must be one of 'linear' or 'sway'.");
+        }
+    }
     sampler.num_steps =
-        runtime::parse_int_option(options, {"num_inference_steps"}).value_or(sampler.num_steps);
-    sampler.cfg_scale_text = runtime::parse_float_option(options, {"text_guidance_scale"})
-                                 .value_or(sampler.cfg_scale_text);
-    sampler.cfg_scale_speaker = runtime::parse_float_option(options, {"speaker_guidance_scale"})
+        runtime::parse_int_option(options, {"num_inference_steps"}).value_or(
+            sampler.t_schedule_mode == EchoScheduleMode::Linear ? sampler.num_steps : sampler.num_steps_sway);
+    if (sampler.t_schedule_mode == EchoScheduleMode::Sway) {
+        sampler.sway_coeff = runtime::parse_float_option(options, {"sway_coeff"})
+            .value_or(sampler.sway_coeff);
+    }
+    if (cfg_mode_ == EchoCfgMode::Independent) {
+        sampler.cfg_scale_text = runtime::parse_float_option(options, {"text_guidance_scale"})
+                                    .value_or(sampler.cfg_scale_text);
+        sampler.cfg_scale_speaker = runtime::parse_float_option(options, {"speaker_guidance_scale"})
                                     .value_or(sampler.cfg_scale_speaker);
+        if (runtime::find_option(options, {"guidance_scale"})) {
+            throw runtime::InvalidRequestError("Echo-TTS guidance_scale is invalid for independent-CFG sampling");
+        }
+    } else { // EchoCfgMode::Joint
+        sampler.cfg_scale = runtime::parse_float_option(options, {"guidance_scale"})
+                                    .value_or(sampler.cfg_scale);
+        if (runtime::find_option(options, {"text_guidance_scale"}) ||
+            runtime::find_option(options, {"speaker_guidance_scale"})) {
+          throw runtime::InvalidRequestError("Echo-TTS text_guidance_scale and speaker_guidance_scale are invalid for joint-CFG sampling");
+        }
+    }
     if (const auto truncation = runtime::parse_float_option(options, {"truncation_factor"})) {
         sampler.truncation_factor = *truncation;
     }
     if (const auto kv_scale = runtime::parse_float_option(options, {"speaker_kv_scale"})) {
         if (*kv_scale == 0.0F) {
-            throw std::runtime_error("speaker_kv_scale must be nonzero");
+            throw runtime::InvalidRequestError("speaker_kv_scale must be nonzero");
         }
         // 1.0 is the documented "disabled" value, not a scale to apply.
         if (*kv_scale != 1.0F) {
@@ -270,7 +398,7 @@ EchoSamplerOptions EchoTtsSession::parse_sampler_options(
     sampler.sequence_length = assets_->config.max_sequence_length;
     if (const auto window_sec = runtime::parse_float_option(options, {"max_duration_sec"})) {
         if (!(*window_sec > 0.0F)) {
-            throw std::runtime_error("Echo-TTS max_duration_sec must be positive");
+            throw runtime::InvalidRequestError("Echo-TTS max_duration_sec must be positive");
         }
         // The window is quantised to whole latent frames. Round *down* so the
         // option keeps its name: the result is never longer than what was asked
@@ -286,12 +414,12 @@ EchoSamplerOptions EchoTtsSession::parse_sampler_options(
     }
     if (const auto interval = runtime::parse_int_option(options, {"guidance_interval"})) {
         if (*interval < 1) {
-            throw std::runtime_error("Echo-TTS guidance_interval must be at least 1");
+            throw runtime::InvalidRequestError("Echo-TTS guidance_interval must be at least 1");
         }
         sampler.cfg_interval = *interval;
     }
     if (sampler.num_steps <= 0) {
-        throw std::runtime_error("Echo-TTS num_inference_steps must be positive");
+        throw runtime::InvalidRequestError("Echo-TTS num_inference_steps must be positive");
     }
     return sampler;
 }
@@ -311,7 +439,7 @@ void EchoTtsSession::prepare(const runtime::SessionPreparationRequest & request)
     if (codec_ == nullptr) {
         if (assets_->codec_weights == nullptr) {
             throw std::runtime_error(
-                "Echo-TTS GGUF has no codec_weights; re-run convert_echo_tts.py with "
+                "Echo-TTS GGUF has no codec_weights; re-run echo_tts_convert.py with "
                 "--fish-dir pointing at the Fish S1-DAC checkpoint");
         }
         const int threads = options().backend.threads > 0 ? options().backend.threads : 1;
@@ -355,7 +483,7 @@ int64_t EchoTtsSession::resolve_reference_max_samples(
         return kDefaultReferenceMaxSamples;
     }
     if (!(*seconds > 0.0F)) {
-        throw std::runtime_error("Echo-TTS reference_duration_sec must be positive");
+        throw runtime::InvalidRequestError("Echo-TTS reference_duration_sec must be positive");
     }
     const auto requested = static_cast<int64_t>(
         static_cast<double>(*seconds) * static_cast<double>(kSampleRate));
@@ -392,6 +520,7 @@ void EchoTtsSession::encode_speaker(const runtime::AudioBuffer & audio) {
     const auto & config = assets_->config;
 
     const EchoReferenceIdentity identity{reference_identity(audio), reference_max_samples_};
+    // In-memory cache first
     if (const auto * cached = reference_cache_.find(identity)) {
         speaker_latent_ = cached->latent;
         speaker_frames_ = cached->frames;
@@ -400,6 +529,45 @@ void EchoTtsSession::encode_speaker(const runtime::AudioBuffer & audio) {
                          static_cast<long long>(speaker_frames_));
         }
         return;
+    }
+    std::string disk_key;
+    if (reference_disk_cache_) {
+        disk_key = "echo-reference/v2/" + identity.id + "/" + std::to_string(identity.max_samples);
+        if (!reference_encoder_identity_) {
+            reference_encoder_identity_ = reference_encoder_identity(*assets_, options().backend);
+        }
+        try {
+            if (const auto payload = reference_disk_cache_->get(disk_key)) {
+                constexpr size_t header_size = 2 * sizeof(uint64_t);
+                if (payload->size() < header_size) {
+                    throw std::runtime_error("truncated Echo reference cache payload");
+                }
+                uint64_t encoder = 0, frames = 0;
+                std::memcpy(&encoder, payload->data(), sizeof(encoder));
+                std::memcpy(&frames, payload->data() + sizeof(encoder), sizeof(frames));
+                const size_t frame_bytes = static_cast<size_t>(config.latent_size) * sizeof(float);
+                const size_t data_bytes = payload->size() - header_size;
+                if (frames == 0 || frames > static_cast<uint64_t>(config.max_speaker_latent_length) ||
+                    frames % static_cast<uint64_t>(config.speaker_patch_size) != 0 ||
+                    data_bytes % frame_bytes != 0 || frames != data_bytes / frame_bytes) {
+                    throw std::runtime_error("invalid Echo reference cache dimensions");
+                }
+                std::vector<float> latent(data_bytes / sizeof(float));
+                std::memcpy(latent.data(), payload->data() + header_size, data_bytes);
+                if (!std::all_of(latent.begin(), latent.end(), [](float x) { return std::isfinite(x); })) {
+                    throw std::runtime_error("non-finite Echo reference cache latents");
+                }
+                if (encoder != *reference_encoder_identity_) {
+                    std::fprintf(stderr, "[warning][echo_tts] Reference cache encoder/PCA or backend differs; reusing cached conditioning may change output.\n");
+                }
+                reference_cache_.put(identity, EchoPreparedSpeaker{latent, static_cast<int64_t>(frames)});
+                speaker_latent_ = std::move(latent);
+                speaker_frames_ = static_cast<int64_t>(frames);
+                return;
+            }
+        } catch (const std::exception & error) {
+            std::fprintf(stderr, "[warning][echo_tts] Reference cache read failed; recomputing: %s\n", error.what());
+        }
     }
 
     if (mem_saver_) {
@@ -459,6 +627,18 @@ void EchoTtsSession::encode_speaker(const runtime::AudioBuffer & audio) {
     speaker_latent_ = std::move(latents);
     speaker_frames_ = frames;
     reference_cache_.put(identity, EchoPreparedSpeaker{speaker_latent_, speaker_frames_});
+    if (reference_disk_cache_) {
+        const uint64_t frames = static_cast<uint64_t>(speaker_frames_);
+        std::vector<std::byte> payload(2 * sizeof(uint64_t) + speaker_latent_.size() * sizeof(float));
+        std::memcpy(payload.data(), &*reference_encoder_identity_, sizeof(uint64_t));
+        std::memcpy(payload.data() + sizeof(uint64_t), &frames, sizeof(frames));
+        std::memcpy(payload.data() + 2 * sizeof(uint64_t), speaker_latent_.data(), speaker_latent_.size() * sizeof(float));
+        try {
+            reference_disk_cache_->put(disk_key, payload);
+        } catch (const std::exception & error) {
+            std::fprintf(stderr, "[warning][echo_tts] Reference cache write failed: %s\n", error.what());
+        }
+    }
     if (mem_saver_) {
         codec_->release_encode_graph();
     }
@@ -484,7 +664,11 @@ runtime::AudioBuffer EchoTtsSession::synthesize_chunk(
     conditioning.speaker_mask.assign(static_cast<size_t>(speaker_frames_), 1.0F);
     conditioning.speaker_frames = speaker_frames_;
 
-    dit_->prepare_conditioning(conditioning);
+    // Note: with cfg_mode_ as a Session-option, it's safe to set the KV cache
+    // allocation based on the current cfg_mode_. If we ever allow cfg_mode_ as a
+    // request-option, this logic will need to be adjusted to the maximum needed
+    // by any allowed cfg mode.
+    dit_->prepare_conditioning(conditioning, cfg_mode_to_kv_lanes(cfg_mode_));
 
     // Adaptive window: OFF by default, enable with AUDIOCPP_ECHO_TTS_ADAPTIVE_WINDOW=1.
     //
@@ -581,16 +765,12 @@ runtime::AudioBuffer EchoTtsSession::synthesize_chunk(
 }
 
 runtime::TaskResult EchoTtsSession::run(const runtime::TaskRequest & request) {
+    const auto wall_start = std::chrono::steady_clock::now();
     require_prepared("Echo-TTS run");
-    auto validation_options = request.options;
-    // Older embedded specs omit this control; the chunk parser validates its value.
-    if (contract_->request_option_keys.find("text_chunk_size") == contract_->request_option_keys.end()) {
-        validation_options.erase("text_chunk_size");
-    }
-    runtime::validate_spec_backed_request_options(validation_options, *contract_, "Echo-TTS");
+    require_supported_request_options(request.options, *contract_);
 
     if (!request.text_input.has_value() || request.text_input->text.empty()) {
-        throw std::runtime_error("Echo-TTS requires text input");
+        throw runtime::InvalidRequestError("Echo-TTS requires text input");
     }
     if (!request.voice.has_value() || !request.voice->speaker.has_value() ||
         !request.voice->speaker->audio.has_value()) {
@@ -632,6 +812,7 @@ runtime::TaskResult EchoTtsSession::run(const runtime::TaskRequest & request) {
     // than clipped at the WAV writer.
     engine::audio::normalize_peak_to_unit_range_and_clamp_in_place(output.samples);
     result.audio_output = std::move(output);
+    engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return result;
 }
 

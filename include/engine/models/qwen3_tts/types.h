@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/runtime/session.h"
+#include "engine/framework/codecs/qwen3_audio_tokenizer_runtime.h"
 
 #include <cstdint>
 #include <optional>
@@ -18,6 +19,7 @@ enum class Qwen3TTSVariant {
 enum class Qwen3TTSPerfMode {
     Standard,
     FlashAttention,
+    MixedAttention,
 };
 
 struct Qwen3TTSGenerationOptions {
@@ -32,6 +34,14 @@ struct Qwen3TTSGenerationOptions {
     int subtalker_top_k = 50;
     float subtalker_top_p = 1.0F;
     uint32_t seed = 1234;
+};
+
+// Where the target text enters the talker for prompts without reference codes: Prefill places the whole
+// text in the prompt; Incremental places its first token there and adds one text row to each generated
+// frame until the text runs out.
+enum class Qwen3TextConditioningMode {
+    Prefill,
+    Incremental,
 };
 
 enum class Qwen3VoiceCloneMode {
@@ -60,6 +70,7 @@ struct Qwen3TTSRequest {
     std::optional<Qwen3VoiceCloneInput> voice_clone = std::nullopt;
     std::optional<Qwen3VoiceDesignInput> voice_design = std::nullopt;
     std::optional<Qwen3CustomVoiceInput> custom_voice = std::nullopt;
+    Qwen3TextConditioningMode text_conditioning_mode = Qwen3TextConditioningMode::Prefill;
     Qwen3TTSGenerationOptions generation;
 };
 
@@ -68,11 +79,7 @@ struct Qwen3TTSResult {
     std::vector<int32_t> codec_codes;
 };
 
-struct Qwen3SpeechCodes {
-    std::vector<int32_t> codes;
-    int64_t frames = 0;
-    int64_t code_groups = 0;
-};
+using Qwen3SpeechCodes = codecs::Qwen3SpeechCodes;
 
 struct Qwen3SpeakerEmbedding {
     std::vector<float> values;

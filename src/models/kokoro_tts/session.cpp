@@ -1,7 +1,9 @@
 #include "engine/models/kokoro_tts/session.h"
 
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/io/json.h"
 #include "engine/framework/rknn/engine.h"
+#include "engine/framework/rknn/engine_resources.h"
 #include "engine/framework/text/chunking.h"
 #include "engine/framework/debug/trace.h"
 #include "engine/framework/runtime/options.h"
@@ -31,6 +33,12 @@ using engine::debug::measure_ms;
 constexpr int64_t kDefaultTextChunkSize = 240;
 constexpr const char * kFamily = "kokoro_tts";
 constexpr const char * kModelName = "Kokoro TTS";
+
+// Chinese and Japanese phonemize to several symbols per character, so a 240-character chunk exceeds the 510-symbol
+// input limit (Chinese does from about 150 characters) and the request fails. 100 characters leave room for denser text.
+int64_t default_text_chunk_size(const KokoroFrontendSessionState & state) {
+    return state.language_code == "z" || state.language_code == "j" ? 100 : kDefaultTextChunkSize;
+}
 
 }  // namespace
 
@@ -69,8 +77,10 @@ KokoroTTSSession::KokoroTTSSession(
         "kokoro_tts.exec_plan",
         {{"generator", "ggml",
           {{"ggml", {options.backend.type}, {}, {}},
-           {"rknn", {}, {"main"}, {}, {"overlap", "gain"}}}}});
+           {"rknn", {}, {"main"}, {}, {"overlap", "gain"}},
+           {"neon", {core::BackendType::Cpu}, {}, {}}}}});
     const auto & generator_plan = exec_plan.at("generator");
+    neon_generator_ = generator_plan.impl == "neon";
     if (generator_plan.impl == "rknn") {
         rknn_generator_path_ = engine::rknn::resolve_engine_path(
             generator_plan.artifacts.at("main"), assets_->resources.model_directory());
@@ -149,7 +159,6 @@ KokoroTTSSession::KokoroTTSSession(
     if (pre_tail_token_capacity_ < 0) {
         throw std::runtime_error("kokoro_tts.pre_tail_tokens must be non-negative");
     }
-    rng_seed_ = runtime::random_u64_seed();
     if (fixed_token_capacity_ > weights_->context_length) {
         throw std::runtime_error("Kokoro fixed token capacity exceeds model context length");
     }
@@ -197,23 +206,6 @@ std::vector<int64_t> KokoroTTSSession::prepared_graph_capacities() const {
     return capacities;
 }
 
-KokoroTTSSession::DecoderCapacityContract KokoroTTSSession::make_decoder_capacity_contract(int64_t decoder_frame_capacity) const {
-    if (decoder_frame_capacity <= 0) {
-        throw std::runtime_error("Kokoro decoder frame capacity must be positive");
-    }
-    DecoderCapacityContract contract = {};
-    contract.decoder_frame_capacity = decoder_frame_capacity;
-    contract.conditioning_sample_capacity = contract.decoder_frame_capacity * 300;
-    const int64_t pad = weights_->decoder.generator.gen_istft_n_fft / 2;
-    contract.conditioning_frame_capacity =
-        1 + (contract.conditioning_sample_capacity + 2 * pad - weights_->decoder.generator.gen_istft_n_fft) /
-                weights_->decoder.generator.gen_istft_hop_size;
-    if (contract.conditioning_sample_capacity <= 0 || contract.conditioning_frame_capacity <= 0) {
-        throw std::runtime_error("Kokoro decoder capacity contract overflowed");
-    }
-    return contract;
-}
-
 void KokoroTTSSession::prepare_graph_capacity(int64_t capacity) {
     if (capacity <= 0) {
         throw std::runtime_error("Kokoro graph capacity must be positive");
@@ -250,47 +242,10 @@ void KokoroTTSSession::prepare_graph_capacity(int64_t capacity) {
     engine::debug::timing_log_scalar("kokoro.prepare.predictor.graph.build_ms", build_ms);
 }
 
-void KokoroTTSSession::prepare_decoder_graph_capacity(int64_t capacity) {
-    if (capacity <= 0) {
-        throw std::runtime_error("Kokoro decoder graph capacity must be positive");
-    }
-    if (prepared_decoder_ && prepared_decoder_capacity_ == capacity) {
-        return;
-    }
-    const int threads = std::max(1, execution_context().config().threads);
-    const bool use_device_backend = !execution_context().uses_host_graph_plan();
-    ggml_backend_t backend = execution_context().backend();
-    const DecoderCapacityContract contract = make_decoder_capacity_contract(capacity);
-    double build_ms = 0.0;
-    kokoro_ggml::KokoroIstftNetDecoderCapacityContract decoder_contract;
-    decoder_contract.decoder_frames = contract.decoder_frame_capacity;
-    decoder_contract.conditioning_frames = contract.conditioning_frame_capacity;
-    if (prepared_decoder_) {
-        build_ms = measure_ms([&]() {
-            prepared_decoder_->prepare(decoder_contract);
-        });
-    } else {
-        build_ms = measure_ms([&]() {
-            prepared_decoder_ = std::make_unique<kokoro_ggml::KokoroIstftNetDecoderRuntime>(
-                weights_,
-                backend,
-                threads,
-                use_device_backend,
-                rng_seed_,
-                decoder_contract,
-                rknn_generator_path_,
-                rknn_generator_overlap_,
-                rknn_generator_gain_);
-        });
-    }
-    prepared_decoder_capacity_ = capacity;
-    prepared_decoder_context_ = contract;
-    engine::debug::timing_log_scalar("kokoro.prepare.decoder_runtime_build_ms", build_ms);
-}
-
 namespace {
 
 constexpr const char * kPhonemesOption = "phonemes";
+constexpr const char * kPhonemeRulesOption = "phoneme_rules";
 constexpr const char * kTimestampsOption = "return_timestamps";
 
 /// The supplied phoneme chunks, or empty when the caller set no such option.
@@ -308,13 +263,13 @@ const std::vector<std::string> & require_phoneme_chunks(
     const auto it = option_arrays.find(kPhonemesOption);
     if (it == option_arrays.end()) return none;
     if (it->second.empty()) {
-        throw std::runtime_error(
+        throw runtime::InvalidRequestError(
             "Kokoro 'phonemes' was set but holds no entries; pass the phonemes to synthesize, or "
             "leave the option unset to use the built-in G2P");
     }
     for (size_t index = 0; index < it->second.size(); ++index) {
         if (it->second[index].empty()) {
-            throw std::runtime_error(
+            throw runtime::InvalidRequestError(
                 "Kokoro supplied phoneme entry " + std::to_string(index) +
                 " is empty; every entry is rendered as its own chunk, so each one must carry "
                 "symbols -- drop the entry instead of leaving it blank");
@@ -380,18 +335,23 @@ void validate_request_options(
     const std::unordered_map<std::string, std::string> & options,
     const std::unordered_map<std::string, std::vector<std::string>> & option_arrays,
     const engine::model_spec::ModelContract & contract) {
+    if (option_arrays.count(kPhonemeRulesOption)) {
+        throw runtime::InvalidRequestError("Kokoro phoneme_rules must be a JSON string, not a string list");
+    }
     const bool old_phonemes = contract.request_option_keys.find(kPhonemesOption) == contract.request_option_keys.end();
+    const bool old_rules = contract.request_option_keys.find(kPhonemeRulesOption) == contract.request_option_keys.end();
     const bool old_speed = contract.request_option_keys.find("speed") == contract.request_option_keys.end();
     const bool old_speaking_rate = contract.request_option_keys.find("speaking_rate") == contract.request_option_keys.end();
     const bool old_timestamps = contract.request_option_keys.find(kTimestampsOption) == contract.request_option_keys.end();
     const bool old_voice_id = contract.request_option_keys.find("voice_id") == contract.request_option_keys.end();
-    if (!old_phonemes && !old_speed && !old_speaking_rate && !old_timestamps && !old_voice_id) {
+    if (!old_phonemes && !old_rules && !old_speed && !old_speaking_rate && !old_timestamps && !old_voice_id) {
         runtime::validate_spec_backed_request_options(options, option_arrays, contract, kModelName);
         return;
     }
     std::unordered_map<std::string, std::string> validation_options;
     for (const auto & [key, _] : options) {
         if ((key == "speed" && old_speed) || (key == "speaking_rate" && old_speaking_rate) ||
+            (key == kPhonemeRulesOption && old_rules) ||
             (key == "voice_id" && old_voice_id) ||
             (key == kTimestampsOption && old_timestamps)) continue;
         validation_options.emplace(key, std::string{});
@@ -580,8 +540,8 @@ void KokoroTTSSession::prepare(const runtime::SessionPreparationRequest & reques
     int64_t request_size = 0;
     const auto & prepare_phonemes = require_phoneme_chunks(request.option_arrays);
     if (request.text.has_value()) {
-        const int64_t text_chunk_size =
-            engine::text::parse_text_chunk_size_override(request.options).value_or(kDefaultTextChunkSize);
+        const int64_t text_chunk_size = engine::text::parse_text_chunk_size_override(request.options).value_or(
+            default_text_chunk_size(resolve_kokoro_frontend_session_state(request.text, voice, *assets_)));
         // The graph is sized for the LARGEST chunk either way. With supplied phonemes the
         // caller's own chunking decides that, so the text is not split -- splitting it would
         // size the graph against a boundary run() is never going to use.
@@ -592,7 +552,7 @@ void KokoroTTSSession::prepare(const runtime::SessionPreparationRequest & reques
             runtime::SessionPreparationRequest chunk_request = request;
             chunk_request.text = runtime::Transcript{chunk, request.text->language};
             const auto frontend_state =
-                resolve_kokoro_frontend_session_state(chunk_request.text, voice, *assets_);
+                resolve_kokoro_frontend_session_state(chunk_request.text, voice, *assets_, chunk_request.options);
             if (prepare_phonemes.empty()) {
                 request_size = std::max(
                     request_size,
@@ -637,12 +597,11 @@ runtime::TaskResult KokoroTTSSession::synthesize(const runtime::TaskRequest & re
     validate_request_options(request.options, request.option_arrays, *contract_);
     const auto voice = voice_with_request_options(request.voice, request.text_input, request.options);
 
-    rng_seed_ = runtime::parse_u64_option(request.options, {"seed"}).value_or(runtime::random_u64_seed());
-    if (prepared_decoder_) prepared_decoder_->set_seed(rng_seed_);
-    engine::debug::trace_log_scalar("kokoro.generation.seed", rng_seed_);
+    const auto seed = runtime::parse_u64_option(request.options, {"seed"}).value_or(runtime::random_u64_seed());
+    engine::debug::trace_log_scalar("kokoro.generation.seed", seed);
 
-    const int64_t text_chunk_size =
-        engine::text::parse_text_chunk_size_override(request.options).value_or(kDefaultTextChunkSize);
+    const int64_t text_chunk_size = engine::text::parse_text_chunk_size_override(request.options).value_or(
+        default_text_chunk_size(resolve_kokoro_frontend_session_state(request.text_input, voice, *assets_)));
     // ⚠ WHEN PHONEMES ARE SUPPLIED THE CALLER OWNS THE CHUNKING. Chunking splits the TEXT, and
     // nothing here knows where the matching cut points in someone else's phoneme stream are --
     // only their G2P does. So the option is a LIST: one entry per chunk, rendered in order and
@@ -679,7 +638,7 @@ runtime::TaskResult KokoroTTSSession::synthesize(const runtime::TaskRequest & re
     std::optional<KokoroFrontendSessionState> shared_state;
     std::string shared_key_prefix;
     if (supplied) {
-        shared_state = resolve_kokoro_frontend_session_state(request.text_input, voice, *assets_);
+        shared_state = resolve_kokoro_frontend_session_state(request.text_input, voice, *assets_, request.options);
         shared_key_prefix = cache_key_prefix(*shared_state, *request.text_input);
     }
     for (size_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
@@ -689,14 +648,18 @@ runtime::TaskResult KokoroTTSSession::synthesize(const runtime::TaskRequest & re
                      : std::optional<std::string_view>{};
         const auto frontend_state = supplied
             ? *shared_state
-            : resolve_kokoro_frontend_session_state(chunk_request.text_input, voice, *assets_);
-        const std::string cache_key =
+            : resolve_kokoro_frontend_session_state(chunk_request.text_input, voice, *assets_, chunk_request.options);
+        std::string cache_key =
             (supplied ? shared_key_prefix : cache_key_prefix(frontend_state, *chunk_request.text_input)) +
             // Without this, two requests with the same text and different supplied phonemes
             // would hit the same cache entry and the second would be spoken as the first --
             // and with a list, every chunk shares one text, so this is the ONLY thing telling
             // them apart.
             std::string(chunk_phonemes.value_or(std::string_view{}));
+        const auto rules = chunk_request.options.find(kPhonemeRulesOption);
+        if (!supplied && rules != chunk_request.options.end()) {
+            cache_key += ":" + std::to_string(rules->second.size()) + ":" + rules->second;
+        }
         KokoroSynthesisInput input;
         frontend_ms += measure_ms([&]() {
             if (!cache_key.empty() && cached_input_ && cache_key == cached_request_key_) {
@@ -727,29 +690,14 @@ runtime::TaskResult KokoroTTSSession::synthesize(const runtime::TaskRequest & re
                 input.style,
                 input.speaking_rate);
         });
-        const int64_t decoder_request_size = predictor.decoder_x_cols;
-        if (predictor.decoder_x_on_backend && predictor.decoder_x_tensor == nullptr) {
-            throw std::runtime_error("Kokoro predictor reported backend decoder features without a tensor");
-        }
-        if (decoder_request_size <= 0) {
-            throw std::runtime_error("Kokoro predictor produced invalid decoder request size");
-        }
-        if (static_cast<int64_t>(predictor.f0_curve.size()) != decoder_request_size) {
-            throw std::runtime_error("Kokoro predictor decoder and f0 frame counts diverged");
-        }
-        if (!prepared_decoder_ || prepared_decoder_capacity_ != decoder_request_size) {
-            prepare_decoder_graph_capacity(decoder_request_size);
-        }
-        if (!prepared_decoder_ ||
-            prepared_decoder_context_.decoder_frame_capacity <= 0 ||
-            decoder_request_size != prepared_decoder_context_.decoder_frame_capacity) {
-            throw std::runtime_error("Kokoro decoder runtime was not prepared");
+        if (!prepared_decoder_) {
+            prepared_decoder_ = std::make_unique<kokoro_ggml::KokoroIstftNetDecoderRuntime>(
+                weights_, execution_context(), rknn_generator_path_, rknn_generator_overlap_,
+                rknn_generator_gain_, neon_generator_);
         }
         std::vector<float> audio;
         decoder_ms += measure_ms([&]() {
-            audio = prepared_decoder_->decode(
-                predictor,
-                input.style);
+            audio = prepared_decoder_->decode(predictor, input.style, seed);
         });
         const auto inference_ended = std::chrono::steady_clock::now();
         inference_ms += std::chrono::duration<double, std::milli>(inference_ended - inference_started).count();
@@ -788,6 +736,27 @@ runtime::TaskResult KokoroTTSSession::synthesize(const runtime::TaskRequest & re
 std::shared_ptr<runtime::IVoiceModelLoader> make_kokoro_tts_loader() {
     runtime::SpecBackedVoiceModelConfig<KokoroAssets> config;
     config.family = kFamily;
+    config.model_resources = [](const std::filesystem::path & path,
+                                const std::unordered_map<std::string, std::string> & options) {
+        const auto option = options.find("kokoro_tts.exec_plan");
+        if (option == options.end()) {
+            return runtime::ModelResourcePlan{};
+        }
+        std::vector<std::string> artifacts;
+        try {
+            const auto plan = io::json::parse(option->second);
+            const auto * generator = plan.find("generator");
+            const auto * impl = generator ? generator->find("impl") : nullptr;
+            if (!impl || impl->as_string() != "rknn") {
+                return runtime::ModelResourcePlan{};
+            }
+            artifacts.push_back(io::json::require_string(generator->require("artifacts"), "main"));
+        } catch (const std::runtime_error &) {
+            // Session loading reports invalid execution plans.
+            return runtime::ModelResourcePlan{};
+        }
+        return rknn::engine_resources(artifacts, path);
+    };
     config.load_assets = [](const std::filesystem::path & model_path) {
         return load_kokoro_assets(model_path);
     };

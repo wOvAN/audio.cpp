@@ -22,6 +22,10 @@
 namespace engine::community_models::parakeet_tdt {
 
 std::shared_ptr<runtime::IVoiceModelLoader> make_parakeet_tdt_loader();
+std::shared_ptr<runtime::IVoiceModelLoader> make_phonon2_asr_loader();
+std::shared_ptr<runtime::IVoiceModelLoader> make_underdog_bark3_loader();
+std::shared_ptr<runtime::IVoiceModelLoader> make_haas_asr_loader();
+std::shared_ptr<runtime::IVoiceModelLoader> make_fluid_speech_loader();
 
 class ParakeetTDTSessionBase : public runtime::RuntimeSessionBase {
 public:
@@ -41,10 +45,11 @@ protected:
     runtime::TaskSpec task_;
     std::shared_ptr<const ParakeetTDTAssets> assets_;
     std::shared_ptr<const engine::model_spec::ModelContract> contract_;
+    std::string option_prefix_;
     std::shared_ptr<const ParakeetWeights> weights_;
-    size_t weight_context_bytes_ = 3072ull * 1024ull * 1024ull;
-    size_t encoder_graph_arena_bytes_ = 1024ull * 1024ull * 1024ull;
-    size_t decoder_graph_arena_bytes_ = 256ull * 1024ull * 1024ull;
+    size_t weight_context_bytes_ = 8ull * 1024ull * 1024ull;
+    size_t encoder_graph_arena_bytes_ = 32ull * 1024ull * 1024ull;
+    size_t decoder_graph_arena_bytes_ = 32ull * 1024ull * 1024ull;
     engine::assets::TensorStorageType matmul_weight_storage_type_ = engine::assets::TensorStorageType::Native;
     engine::assets::TensorStorageType conv_weight_storage_type_ = engine::assets::TensorStorageType::Native;
     bool encoder_flash_attention_ = false;
@@ -73,12 +78,17 @@ private:
     runtime::TaskResult run_long_form(
         const runtime::AudioBuffer & audio,
         const ParakeetDecodeOptions & options);
+    runtime::TaskResult run_independent_windows(
+        const runtime::AudioBuffer & audio,
+        const ParakeetDecodeOptions & options);
     runtime::TaskResult run_vad_chunks(
         const runtime::AudioBuffer & audio,
         const std::unordered_map<std::string, std::string> & request_options,
         const ParakeetDecodeOptions & options);
     runtime::IOfflineVoiceTaskSession & vad_session();
 
+    enum class LongFormStrategy { Stateful, Stateless };
+    LongFormStrategy long_form_strategy_ = LongFormStrategy::Stateful;
     std::string offline_mode_ = "full_context";
     int64_t center_samples_ = 0;
     int64_t left_context_samples_ = 0;
@@ -98,6 +108,7 @@ public:
         runtime::SessionOptions options,
         std::shared_ptr<const ParakeetTDTAssets> assets,
         std::shared_ptr<const engine::model_spec::ModelContract> contract);
+    ~ParakeetTDTStreamingSession() override;
 
     std::string family() const override;
     runtime::VoiceTaskKind task_kind() const override;
@@ -118,10 +129,10 @@ private:
     int64_t left_context_samples_ = 0;
     int64_t right_context_samples_ = 0;
     int64_t next_center_start_sample_ = 0;
-    int64_t decoded_frame_offset_ = 0;
     int64_t buffer_start_sample_ = 0;
     int64_t received_samples_ = 0;
     runtime::AudioBuffer streaming_audio_;
+    std::unique_ptr<WindowFrontend> window_frontend_;
     ParakeetDecodeOptions streaming_decode_options_;
     std::vector<int32_t> token_ids_;
     std::vector<int32_t> token_frame_indices_;
